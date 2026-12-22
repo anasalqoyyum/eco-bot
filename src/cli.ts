@@ -35,23 +35,30 @@ const print = (line: string) => console.log(line);
 
 const t3 = createT3Client({ mcpUrl, token: () => readToken() });
 
-if (command === "login") {
-  const token = await login({
-    mcpUrl: values.remote ? remoteMcpUrl() : mcpUrl(),
-    input: process.stdin,
-    print,
-  });
-  print(`Signed in until ${token.expiresAt}. Token saved to ${saveToken(token)}.`);
-  const { links } = await t3.links();
-  for (const link of links) print(`${link.label}: ${link.status}, link expires ${link.expiresAt}`);
-} else if (command === "smoke" && machine !== undefined) {
-  const config = loadConfig();
-  const environmentId = config.machines[machine];
-  if (environmentId === undefined) {
-    throw new Error(`No machine "${machine}" in the config: ${Object.keys(config.machines).join(", ")}`);
+async function main(): Promise<void> {
+  if (command === "login") {
+    const token = await login({
+      mcpUrl: values.remote ? remoteMcpUrl() : mcpUrl(),
+      input: process.stdin,
+      print,
+    });
+    print(`Signed in until ${token.expiresAt}. Token saved to ${saveToken(token)}.`);
+    const { links } = await t3.links();
+    for (const link of links) print(`${link.label}: ${link.status}, link expires ${link.expiresAt}`);
+  } else if (command === "smoke" && machine !== undefined) {
+    const config = loadConfig();
+    const environmentId = config.machines[machine];
+    if (environmentId === undefined) {
+      throw new Error(`No machine "${machine}" in the config: ${Object.keys(config.machines).join(", ")}`);
+    }
+    await smoke({ t3, environmentId, runtimeMode: config.runtimeMode, prompt: values.prompt, print });
+  } else {
+    print(USAGE);
+    process.exitCode = 2;
   }
-  await smoke({ t3, environmentId, runtimeMode: config.runtimeMode, prompt: values.prompt, print });
-} else {
-  print(USAGE);
-  process.exitCode = 2;
 }
+
+await main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exitCode = 1;
+});
