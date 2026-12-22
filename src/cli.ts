@@ -47,7 +47,14 @@ async function start(): Promise<void> {
   const config = loadConfig();
   const slack = createSlack();
   const store = new Store(join(stateDir(), "eco-bot.sqlite"));
-  const bot = createBot({ config, t3, store, reply: slack.post, log: print });
+  const bot = createBot({
+    config,
+    t3,
+    store,
+    reply: slack.post,
+    readThread: slack.readThread,
+    log: print,
+  });
   const remind = () =>
     remindOfExpiry({
       token: readToken,

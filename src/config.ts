@@ -12,6 +12,7 @@ export const Config = z
     allowedUserIds: z.array(z.string().min(1)).min(1),
     mcpUrl: z.url().optional(),
     runtimeMode: RuntimeMode,
+    postThreadLink: z.boolean().default(false),
     defaultMachine: z.string(),
     machines: z.record(z.string().regex(/^[a-z0-9-]+$/), z.uuid()),
   })

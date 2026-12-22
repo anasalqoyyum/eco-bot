@@ -1,13 +1,12 @@
 export type Target =
-  | { readonly type: "request"; readonly machine: string; readonly project?: string; readonly prompt: string }
+  | { readonly type: "request"; readonly machine?: string; readonly project?: string; readonly prompt: string }
   | { readonly type: "unknown-machine"; readonly alias: string }
   | { readonly type: "empty" };
 
-/** Reads `[<alias>[/<project>]:] <prompt>`. No language model, so a prompt cannot change the machine. */
+/** Reads `[<alias>[/<project>]:] <prompt>`, with no machine when the text names none. No language model, so a prompt cannot change the machine. */
 export function parseTarget(
   text: string,
   machines: Readonly<Record<string, string>>,
-  defaultMachine: string,
 ): Target {
   const trimmed = text.trim();
   const match = /^([^\s:/]+)(\/[^:\n]*)?:(.*)$/s.exec(trimmed);
@@ -24,5 +23,5 @@ export function parseTarget(
     if (slashProject !== undefined) return { type: "unknown-machine", alias: rawAlias };
   }
   if (trimmed === "") return { type: "empty" };
-  return { type: "request", machine: defaultMachine, prompt: trimmed };
+  return { type: "request", prompt: trimmed };
 }

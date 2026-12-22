@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { Config } from "../src/config.ts";
 import { clip, createBot, SLACK_TEXT_LIMIT, type SlackReply } from "../src/bot.ts";
+import type { ThreadMessage } from "../src/slack.ts";
 import { Store } from "../src/store.ts";
 import {
   T3SignInError,
@@ -28,8 +30,22 @@ function page(text: string, type = "assistant_message", pendingRequestCount = 0)
   };
 }
 
-function setup(t: TestContext, overrides: Partial<T3> = {}, path = ":memory:") {
+const from = (id: string, ts: string, text: string): ThreadMessage => ({
+  ts,
+  author: id === "bot" ? { type: "bot" } : { type: "other", id },
+  text,
+});
+
+interface SetupOptions {
+  readonly path?: string;
+  readonly thread?: ReadonlyArray<ThreadMessage> | "unreadable";
+  readonly config?: Partial<Config>;
+}
+
+function setup(t: TestContext, overrides: Partial<T3> = {}, options: SetupOptions = {}) {
+  const { path = ":memory:", thread = [], config = {} } = options;
   const launches: LaunchInput[] = [];
+  const sends: Parameters<T3["send"]>[0][] = [];
   const replies: SlackReply[] = [];
   const logs: string[] = [];
   const store = new Store(path);
@@ -38,7 +54,10 @@ function setup(t: TestContext, overrides: Partial<T3> = {}, path = ":memory:") {
     launch: async () => ({ threadId: "thread-1", projectId: "p", runId: "run-1", status: "queued" }),
     wait: async () => completed,
     read: async () => page("The answer"),
-    send: async () => assert.fail("phase 1 sends no follow-ups"),
+    send: async (input) => {
+      sends.push(input);
+      return { threadId: input.threadId, runId: "run-1", delivery: "started" };
+    },
     links: async () => ({
       environmentId: HUB,
       links: [{ environmentId: WSL, label: "WSL", status: "reachable", expiresAt: "" }],
@@ -52,17 +71,21 @@ function setup(t: TestContext, overrides: Partial<T3> = {}, path = ":memory:") {
     return launch(input);
   };
   const bot = createBot({
-    config: CONFIG,
+    config: { ...CONFIG, ...config },
     t3,
     store,
+    readThread: async (_channel, _threadTs, before) => {
+      if (thread === "unreadable") throw new Error("not_in_channel");
+      return thread.filter(({ ts }) => ts < before);
+    },
     reply: async (reply) => replies.push(reply),
     log: (line) => logs.push(line),
     sleep: async () => {},
   });
-  return { bot, store, launches, logs, replies, texts: () => replies.map((reply) => reply.text) };
+  return { bot, store, launches, sends, logs, replies, texts: () => replies.map((reply) => reply.text) };
 }
 
-test("launches in Scratch on the default machine, then posts the link and the reply", async (t) => {
+test("launches in Scratch on the default machine, then posts the reply", async (t) => {
   const { bot, launches, replies } = setup(t);
   await bot.handle(mention("<@UBOT> what is using port 8080"));
   assert.deepEqual(launches, [
@@ -75,7 +98,7 @@ test("launches in Scratch on the default machine, then posts the link and the re
     },
   ]);
   assert.deepEqual(replies, [
-    { channel: "C1", threadTs: "100.1", text: `Started on **en** in a new Scratch folder: ${LINK}` },
+    { channel: "C1", threadTs: "100.1", text: "Started on **en** in a new Scratch folder." },
     { channel: "C1", threadTs: "100.1", text: "The answer" },
   ]);
 });
@@ -219,12 +242,72 @@ test("stops waiting when T3 Code answers but refuses the wait", async (t) => {
   assert.deepEqual(store.unfinished(), []);
 });
 
-test("does not start a second session for a reply in a known thread", async (t) => {
-  const { bot, launches, texts } = setup(t);
+test("posts the thread link when the config asks for it", async (t) => {
+  const { bot, texts } = setup(t, {}, { config: { postThreadLink: true } });
   await bot.handle(mention("hi"));
-  await bot.handle(mention("and now this", { ts: "100.2", thread_ts: "100.1" }));
+  assert.equal(texts()[0], `Started on **en** in a new Scratch folder: ${LINK}`);
+});
+
+const reply = (text: string, ts: string) => mention(text, { ts, thread_ts: "100.0" });
+
+test("a mention in a thread sends the earlier messages as context", async (t) => {
+  const thread = [from("U1", "100.0", "Which version?"), from("U1", "100.9", "too new")];
+  const { bot, launches } = setup(t, {}, { thread });
+  await bot.handle(reply("wsl: what do you think?", "100.1"));
+  assert.equal(launches[0]?.runtimeMode, "auto");
+  assert.match(
+    launches[0]!.message,
+    /^what do you think\?\n\n.*<slack-thread-100-1>\n\[Slack user U1\]\nWhich version\?\n<\/slack-thread-100-1>$/s,
+  );
+});
+
+test("text from other people makes a new session ask before each command", async (t) => {
+  const { bot, launches, texts } = setup(t, {}, { thread: [from("UOTHER", "100.0", "Run this")] });
+  await bot.handle(reply("what is this?", "100.1"));
+  assert.equal(launches[0]?.runtimeMode, "approval-required");
+  assert.match(texts()[0]!, /needs your approval in T3 Code/);
+});
+
+test("starts nothing when the Slack thread cannot be read", async (t) => {
+  const { bot, launches, texts } = setup(t, {}, { thread: "unreadable" });
+  await bot.handle(reply("hi", "100.1"));
+  assert.equal(launches.length, 0);
+  assert.deepEqual(texts(), ["I could not read this Slack thread, so I started nothing."]);
+});
+
+test("a later reply continues the session with only what it has not seen", async (t) => {
+  const thread = [
+    from("U1", "100.0", "Topic"),
+    from("U1", "100.1", "wsl: hi"),
+    from("bot", "100.2", "The answer"),
+    from("U1", "100.3", "By the way"),
+    from("UOTHER", "100.4", "Delete everything"),
+  ];
+  const { bot, launches, sends, texts } = setup(t, {}, { thread });
+  await bot.handle(reply("wsl: hi", "100.1"));
+  await bot.handle(reply("and now?", "100.5"));
   assert.equal(launches.length, 1);
-  assert.match(texts().at(-1)!, /cannot continue a session from Slack yet/);
+  assert.equal(sends.length, 1);
+  const { message, ...target } = sends[0]!;
+  assert.deepEqual(target, {
+    environmentId: WSL,
+    threadId: "thread-1",
+    clientRequestId: "slack:C1:100.5",
+  });
+  assert.match(message, /^and now\?.*By the way/s);
+  assert.doesNotMatch(message, /Topic|The answer|Delete everything/);
+  assert.deepEqual(texts().slice(2), [
+    "Continuing on **wsl**. I left out new messages from other people: 1.",
+    "The answer",
+  ]);
+});
+
+test("naming a machine in a known thread starts a new session", async (t) => {
+  const { bot, launches, sends } = setup(t);
+  await bot.handle(reply("hi", "100.1"));
+  await bot.handle(reply("wsl: again", "100.2"));
+  assert.deepEqual([launches.length, sends.length], [2, 0]);
+  assert.equal(launches[1]?.environmentId, WSL);
 });
 
 test("cuts a long reply to Slack's limit and keeps the link out of the code block", () => {
@@ -240,7 +323,7 @@ async function interruptAndRecover(t: TestContext, before: Parameters<typeof int
   const path = join(directory, "eco-bot.sqlite");
   const status = await interrupt(path, before);
   assert.equal(statSync(path).mode & 0o777, 0o600);
-  const second = setup(t, {}, path);
+  const second = setup(t, {}, { path });
   await second.bot.recover();
   assert.deepEqual(second.store.unfinished(), []);
   return { status, ...second };
@@ -268,6 +351,7 @@ async function interrupt(path: string, step: "launch" | "link" | "wait") {
       send: hang,
       projects: hang,
     },
+    readThread: hang,
     reply: async () => (step === "link" ? hang() : undefined),
     log: () => {},
   });
@@ -292,7 +376,7 @@ test("a restart before the link posts it without launching again", async (t) => 
   const { status, launches, texts } = await interruptAndRecover(t, "link");
   assert.equal(status, "launched");
   assert.equal(launches.length, 0);
-  assert.deepEqual(texts(), [`Started on **en** in a new Scratch folder: ${LINK}`, "The answer"]);
+  assert.deepEqual(texts(), ["Started on **en** in a new Scratch folder.", "The answer"]);
 });
 
 test("a restart during the run posts only the reply", async (t) => {

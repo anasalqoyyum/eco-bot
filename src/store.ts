@@ -69,14 +69,19 @@ export class Store {
     return changes === 1;
   }
 
-  saveLaunch({ channel, ts }: RequestKey, launched: Launched): void {
+  saveLaunch(
+    { channel, ts }: RequestKey,
+    launched: Launched,
+    status: "launched" | "waiting" = "launched",
+  ): void {
     this.#db
       .prepare(
-        `UPDATE requests SET status = 'launched', text = NULL, machine = ?, project = ?,
+        `UPDATE requests SET status = ?, text = NULL, machine = ?, project = ?,
            environmentId = ?, threadId = ?, runId = ?
          WHERE channel = ? AND ts = ?`,
       )
       .run(
+        status,
         launched.machine,
         launched.project,
         launched.environmentId,
@@ -93,15 +98,15 @@ export class Store {
       .run(status, channel, ts);
   }
 
-  /** Whether this Slack thread already has a T3 Code thread. */
-  hasThread(channel: string, threadTs: string): boolean {
-    return (
-      this.#db
-        .prepare(
-          `SELECT 1 FROM requests WHERE channel = ? AND threadTs = ? AND threadId IS NOT NULL`,
-        )
-        .get(channel, threadTs) !== undefined
-    );
+  /** The newest request in this Slack thread that has a T3 Code thread. */
+  latestSession(channel: string, threadTs: string): (Launched & { ts: string }) | undefined {
+    return this.#db
+      .prepare(
+        `SELECT ts, machine, project, environmentId, threadId, runId FROM requests
+         WHERE channel = ? AND threadTs = ? AND threadId IS NOT NULL
+         ORDER BY ts DESC LIMIT 1`,
+      )
+      .get(channel, threadTs) as (Launched & { ts: string }) | undefined;
   }
 
   unfinished(): StoredRequest[] {

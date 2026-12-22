@@ -1,7 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.ts";
 import { acceptEvent } from "./slack-event.ts";
-import type { SlackPost } from "./slack.ts";
+import type { Slack, SlackPost, ThreadMessage } from "./slack.ts";
+import { withThreadContext } from "./thread-context.ts";
 import type { Launched, RequestKey, Store, StoredRequest } from "./store.ts";
 import { lastRunItem, T3SignInError, T3ToolError, threadLink, type Project, type T3 } from "./t3.ts";
 import { parseTarget } from "./target.ts";
@@ -18,6 +19,7 @@ export interface BotOptions {
   readonly t3: T3;
   readonly store: Store;
   readonly reply: (reply: SlackReply) => Promise<unknown>;
+  readonly readThread: Slack["readThread"];
   /** Receives message IDs and error text, never prompts or replies. */
   readonly log: (line: string) => void;
   readonly sleep?: (ms: number) => Promise<unknown>;
@@ -36,9 +38,16 @@ export interface Bot {
 /** Ends a request with a reply instead of a launch. */
 class Rejection extends Error {}
 
+interface Launch {
+  readonly place: Launched;
+  /** Replaces the usual "Started on" message. */
+  readonly notice?: string;
+}
+
 type Running = StoredRequest & { environmentId: string; threadId: string; runId: string };
 
-export function createBot({ config, t3, store, reply, log, sleep = delay }: BotOptions): Bot {
+export function createBot(options: BotOptions): Bot {
+  const { config, t3, store, reply, readThread, log, sleep = delay } = options;
   const say = (request: Pick<StoredRequest, "channel" | "threadTs">, text: string) =>
     reply({ channel: request.channel, threadTs: request.threadTs, text: clip(text) });
 
@@ -74,13 +83,39 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
     );
   }
 
-  async function launch(request: StoredRequest): Promise<Launched> {
-    if (request.threadTs !== request.ts && store.hasThread(request.channel, request.threadTs)) {
+  /** The Slack messages before this one, or none when it is not in a thread. */
+  async function earlierMessages({ channel, threadTs, ts }: StoredRequest): Promise<ThreadMessage[]> {
+    if (threadTs === ts) return [];
+    try {
+      return await readThread(channel, threadTs, ts);
+    } catch (error) {
+      log(`${describe({ channel, ts })}: reading the Slack thread failed: ${String(error)}`);
+      throw new Rejection("I could not read this Slack thread, so I started nothing.");
+    }
+  }
+
+  const isOutsider = ({ author }: ThreadMessage) =>
+    author.type === "other" && !config.allowedUserIds.includes(author.id);
+
+  /** Sends the call again once, because the first may have worked and lost only its response. */
+  async function twice<T>(attempt: () => Promise<T>): Promise<T> {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (error instanceof T3SignInError) throw error;
+    }
+    try {
+      return await attempt();
+    } catch (error) {
+      if (error instanceof T3SignInError || error instanceof T3ToolError) throw error;
       throw new Rejection(
-        "I cannot continue a session from Slack yet. Reply in T3 Code, or send a new message outside this thread.",
+        "T3 Code stopped answering while I sent this. It may have started, so check T3 Code before you send it again.",
       );
     }
-    const target = parseTarget(request.text ?? "", config.machines, config.defaultMachine);
+  }
+
+  async function launch(request: StoredRequest): Promise<Launch> {
+    const target = parseTarget(request.text ?? "", config.machines);
     const aliases = Object.keys(config.machines).join(", ");
     if (target.type === "unknown-machine") {
       throw new Rejection(`I know no machine "${target.alias}". Machines: ${aliases}.`);
@@ -90,7 +125,37 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
         `Tell me what to do, for example \`${config.defaultMachine}: what is using port 8080\`. Machines: ${aliases}.`,
       );
     }
-    const { machine, prompt } = target;
+    const { prompt } = target;
+    const clientRequestId = `slack:${request.channel}:${request.ts}`;
+    const session = store.latestSession(request.channel, request.threadTs);
+    if (session !== undefined && target.machine === undefined) {
+      const { ts: since, ...previous } = session;
+      await assertReachable(previous.machine, previous.environmentId);
+      // The session already has the older messages and its own replies.
+      const messages = (await earlierMessages(request)).filter(
+        (message) => message.ts > since && message.author.type !== "bot",
+      );
+      // A session keeps the mode it started with, so text from other people stays out of it.
+      const leftOut = messages.filter(isOutsider).length;
+      const message = withThreadContext(
+        prompt,
+        messages.filter((entry) => !isOutsider(entry)),
+        request.ts,
+        leftOut,
+      );
+      const { environmentId, threadId } = previous;
+      const sent = await twice(() =>
+        t3.send({ environmentId, threadId, message, clientRequestId }),
+      );
+      return {
+        place: { ...previous, runId: sent.runId },
+        notice:
+          `Continuing on **${previous.machine}**.` +
+          (leftOut === 0 ? "" : ` I left out new messages from other people: ${leftOut}.`),
+      };
+    }
+
+    const machine = target.machine ?? config.defaultMachine;
     const environmentId = config.machines[machine]!;
     await assertReachable(machine, environmentId);
     const project =
@@ -98,39 +163,36 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
         ? undefined
         : await findProject(machine, environmentId, target.project);
 
-    const attempt = () =>
+    const messages = await earlierMessages(request);
+    const supervised = messages.some(isOutsider);
+    // T3 Code answers a repeated clientRequestId with the thread it already made.
+    const launched = await twice(() =>
       t3.launch({
         environmentId,
         ...(project === undefined ? {} : { project }),
         title: prompt.split("\n", 1)[0]!.slice(0, 80),
-        message: prompt,
-        runtimeMode: config.runtimeMode,
-        clientRequestId: `slack:${request.channel}:${request.ts}`,
-      });
-    // The first launch may have worked and lost only its response. T3 Code answers a repeated
-    // clientRequestId with the thread it already made.
-    const launched = await attempt()
-      .catch((error: unknown) => {
-        if (error instanceof T3SignInError) throw error;
-        return attempt();
-      })
-      .catch((error: unknown) => {
-        if (error instanceof T3SignInError || error instanceof T3ToolError) throw error;
-        throw new Rejection(
-          "T3 Code stopped answering during the launch. This may have started, so check T3 Code before you send it again.",
-        );
-      });
+        message: withThreadContext(prompt, messages, request.ts),
+        // An instruction in someone else's message must not run a command by itself.
+        runtimeMode: supervised ? "approval-required" : config.runtimeMode,
+        clientRequestId,
+      }),
+    );
     if (launched.runId === null) {
       throw new Rejection(
         `T3 Code created the thread but started no run: ${threadLink(environmentId, launched.threadId)}`,
       );
     }
-    return {
+    const place = {
       machine,
       project: project?.title ?? null,
       environmentId,
       threadId: launched.threadId,
       runId: launched.runId,
+    };
+    if (!supervised) return { place };
+    return {
+      place,
+      notice: `${startedText(place)} Other people wrote in this Slack thread, so each command needs your approval in T3 Code.`,
     };
   }
 
@@ -154,6 +216,13 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
     } catch {
       return false;
     }
+  }
+
+  function startedText(run: Omit<Launched, "machine"> & Pick<StoredRequest, "machine">): string {
+    const place = run.project === null ? "in a new Scratch folder" : `in ${run.project}`;
+    const text = `Started on **${run.machine}** ${place}`;
+    if (!config.postThreadLink) return `${text}.`;
+    return `${text}: ${threadLink(run.environmentId, run.threadId)}`;
   }
 
   async function finalReply(run: Running): Promise<string> {
@@ -210,7 +279,7 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
   async function process(request: StoredRequest): Promise<void> {
     let current = request;
     if (current.status === "received") {
-      let launched: Launched;
+      let launched: Launch;
       try {
         launched = await launch(current);
       } catch (error) {
@@ -219,16 +288,15 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
         store.setStatus(request, "done");
         return;
       }
-      store.saveLaunch(request, launched);
-      current = { ...current, ...launched, status: "launched" };
+      const { place, notice } = launched;
+      const status = notice === undefined ? "launched" : "waiting";
+      store.saveLaunch(request, place, status);
+      current = { ...current, ...place, status };
+      if (notice !== undefined) await say(request, notice);
     }
     const run = current as Running;
     if (run.status === "launched") {
-      const place = run.project === null ? "in a new Scratch folder" : `in ${run.project}`;
-      await say(
-        run,
-        `Started on **${run.machine}** ${place}: ${threadLink(run.environmentId, run.threadId)}`,
-      );
+      await say(run, startedText(run));
       store.setStatus(run, "waiting");
     }
     await say(run, await finalReply(run));

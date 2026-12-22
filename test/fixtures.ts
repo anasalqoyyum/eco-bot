@@ -6,6 +6,7 @@ export const ALLOWED = { slackTeamId: "T1", allowedUserIds: ["U1"] };
 export const CONFIG: Config = {
   ...ALLOWED,
   runtimeMode: "auto",
+  postThreadLink: false,
   defaultMachine: "en",
   machines: { en: HUB, wsl: WSL },
 };

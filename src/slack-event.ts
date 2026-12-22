@@ -49,7 +49,7 @@ export function acceptEvent(
 }
 
 /** Undoes Slack's markup, so the agent gets what was typed. */
-function plainText(text: string, botUserIds: ReadonlyArray<string>): string {
+export function plainText(text: string, botUserIds: ReadonlyArray<string>): string {
   return text
     .replace(/<@([A-Z0-9]+)(?:\|[^>]*)?>/g, (mention, id: string) =>
       botUserIds.includes(id) ? "" : mention,

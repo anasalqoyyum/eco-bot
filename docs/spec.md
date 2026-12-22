@@ -1,10 +1,10 @@
 # Anas' Eco: a Slack bot that starts T3 Code threads
 
-Status: 2026-12-22. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. The phase 1 code and the sign-in reminder from phase 3 exist. `pnpm start` connects to Slack, but no request has come from Slack yet. The systemd unit is written and not installed.
+Status: 2026-12-22. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. The phase 1 code and the sign-in reminder from phase 3 exist. `pnpm start` connects to Slack, and requests from Slack have run. Follow-ups from phase 2 exist and have only been tested against a fake T3 Code. The systemd unit is written and not installed.
 
 ## Goal
 
-Anas' Eco is mentioned as `@anas-eco`. You mention it in a Slack channel, or send it a direct message. It starts a T3 Code thread on the machine you name, or on en if you name none. It posts the thread link and the agent's final reply in the Slack thread. Your replies in the Slack thread go to the same T3 Code thread.
+Anas' Eco is mentioned as `@anas-eco`. You mention it in a Slack channel, or send it a direct message. It starts a T3 Code thread on the machine you name, or on en if you name none. It posts the agent's final reply in the Slack thread, and the thread link if the config asks for it. Your replies in the Slack thread go to the same T3 Code thread.
 
 ```text
 @anas-eco wsl/my-app: fix the flaky auth test      project my-app on AnasAB-WSL
@@ -102,7 +102,7 @@ Checked on this machine on 2026-12-22.
 2. The bot drops events from other workspaces, unlisted users and bots.
 3. It saves the Slack channel and message timestamp in SQLite. A repeated delivery finds the saved row and stops.
 4. It calls `t3_thread_launch` with the environment, project, prompt, runtime mode and a `clientRequestId` built from the Slack channel and timestamp.
-5. It replies in the Slack thread with the machine, project and link: `https://app.t3.codes/threads/<environmentId>/<threadId>`.
+5. It replies in the Slack thread with the machine and project. With `postThreadLink: true` it adds the link: `https://app.t3.codes/threads/<environmentId>/<threadId>`. The default is `false`. Messages that send you to T3 Code, such as "needs input", always have the link.
 6. It calls `t3_thread_wait` in a loop. Each call waits at most 45 seconds. T3 Code forwards a wait for a linked machine and applies the same limit there. [Source][forward]
 7. A wait does not end when the agent asks a question or needs approval. After each wait that times out, the bot reads `pendingRequestCount` with `t3_thread_read`. T3 Code's own CLI does the same. [Source][cliwait]
 8. The bot passes `untilDelegatedWorkSettled: true`. The wait then ends after the run's subagents finish, and `resultRun` names the run with the final answer.
@@ -110,9 +110,18 @@ Checked on this machine on 2026-12-22.
 
 ### Follow-up
 
-This is phase 2. Until then, a message in a Slack thread that already has a session gets a reply that says follow-ups do not work yet.
+A message that names no machine continues the newest session of its Slack thread. A message that names a machine starts a new session there.
 
 The bot looks up the Slack thread in SQLite and calls `t3_thread_send` with `mode: "queue"`. Each Slack message then gets its own run and its own reply.
+
+### Slack thread as context
+
+A request inside a Slack thread carries the earlier messages of that thread, marked as context and not as instructions. A new session gets all of them. A follow-up gets only the messages since the last request, because the session has the rest.
+
+- Above 50,000 characters, the bot keeps the first message and the newest ones, and says how many it left out.
+- Files appear as names only. Text inside forwarded messages is not included.
+- When someone who is not on the allowlist wrote in the thread, a new session starts with `runtimeMode: "approval-required"`, and the bot says so. An instruction in that text then cannot run a command by itself.
+- A session keeps its mode, so a follow-up leaves out new messages from people who are not on the allowlist, and the bot says how many.
 
 ### Catch-up, phase 4
 
@@ -142,7 +151,7 @@ You ask for a check-in in plain language. The agent creates it with T3 Code's ow
 Anyone who controls an allowed Slack account can run code on all linked machines as your OS user.
 
 - Allow one workspace ID and your user ID only. Ignore everything else without replying.
-- Approve the bot at **Auto** in T3 Code, and pass `runtimeMode: "auto"` on every launch. If the mode is omitted, T3 Code uses the highest mode the client was approved for.
+- Approve the bot at **Auto** in T3 Code, and pass a `runtimeMode` on every launch, `auto` except as described under "Slack thread as context". If the mode is omitted, T3 Code uses the highest mode the client was approved for.
 - **Supervised** mode stalls, because the bot cannot approve permission requests.
 - Store the Slack tokens and the T3 Code token in files with mode `0600`, outside the repository.
 - Do not log prompts or replies. SQLite holds the text of a request until its launch succeeds, so a restart can repeat the launch. The bot then deletes it.
@@ -178,6 +187,7 @@ Configuration:
   "slackTeamId": "T...",
   "allowedUserIds": ["U..."],
   "runtimeMode": "auto",
+  "postThreadLink": false,
   "defaultMachine": "en",
   "machines": {
     "wsl": "d3ee4763-87e9-45a7-a80e-4840bc259fb0",
@@ -261,7 +271,7 @@ You own the personal workspace, so you can approve the app yourself. A company w
      token_rotation_enabled: false
    ```
 
-   The same manifest is in `slack-app-manifest.yaml` in the repository root. The app is named "Anas' Eco". The bot user is named `anas-eco`, because Slack builds the mention name from it and replaces apostrophes and spaces. `channels:history` and `groups:history` are for `catchup`. Requesting them now avoids a second install.
+   The same manifest is in `slack-app-manifest.yaml` in the repository root. The app is named "Anas' Eco". The bot user is named `anas-eco`, because Slack builds the mention name from it and replaces apostrophes and spaces. `channels:history` and `groups:history` let the bot read the thread a request is in, and later `catchup`.
 
 2. Under **Basic Information → App-Level Tokens**, create a token with `connections:write`. It starts with `xapp-`.
 3. Install the app to the workspace and copy the bot token. It starts with `xoxb-`.
