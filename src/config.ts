@@ -1,0 +1,45 @@
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import * as z from "zod";
+
+export const RuntimeMode = z.enum(["approval-required", "auto-accept-edits", "auto", "full-access"]);
+export type RuntimeMode = z.infer<typeof RuntimeMode>;
+
+export const Config = z
+  .strictObject({
+    slackTeamId: z.string().min(1),
+    allowedUserIds: z.array(z.string().min(1)).min(1),
+    mcpUrl: z.url().optional(),
+    runtimeMode: RuntimeMode,
+    defaultMachine: z.string(),
+    machines: z.record(z.string().regex(/^[a-z0-9-]+$/), z.uuid()),
+  })
+  .refine((config) => Object.hasOwn(config.machines, config.defaultMachine), {
+    message: "defaultMachine must be one of the machines",
+    path: ["defaultMachine"],
+  });
+export type Config = z.infer<typeof Config>;
+
+export const CONFIG_PATH = process.env.ECO_BOT_CONFIG || "config.json";
+
+export function loadConfig(path = CONFIG_PATH): Config {
+  const parsed = Config.safeParse(JSON.parse(readFileSync(path, "utf8")));
+  if (!parsed.success) throw new Error(`${path} is invalid:\n${z.prettifyError(parsed.error)}`);
+  return parsed.data;
+}
+
+/** T3 Code records its port here at each start, so a changed port needs no config edit. */
+export function localMcpUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const path = join(env.T3CODE_HOME || join(homedir(), ".t3"), "userdata", "server-runtime.json");
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    throw new Error(`T3 Code is not running here: cannot read ${path}. Start it or set mcpUrl.`, {
+      cause: error,
+    });
+  }
+  const { port } = z.object({ port: z.int().positive() }).parse(JSON.parse(text));
+  return `http://localhost:${port}/mcp`;
+}

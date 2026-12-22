@@ -1,0 +1,27 @@
+{
+  "name": "eco-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Slack bot that starts T3 Code threads",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "login": "node src/cli.ts login",
+    "smoke": "node src/cli.ts smoke",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --deny-warnings",
+    "test": "node --test 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "oxlint": "^1.99.0",
+    "typescript": "^7.1.2"
+  }
+}

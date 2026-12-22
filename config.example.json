@@ -1,0 +1,10 @@
+{
+  "slackTeamId": "T00000000",
+  "allowedUserIds": ["U00000000"],
+  "runtimeMode": "auto",
+  "defaultMachine": "en",
+  "machines": {
+    "en": "00000000-0000-4000-8000-000000000001",
+    "wsl": "00000000-0000-4000-8000-000000000002"
+  }
+}
