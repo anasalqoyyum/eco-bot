@@ -1,0 +1,14 @@
+[Unit]
+Description=eco-bot, Slack to T3 Code
+After=t3code.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/repo/eco-bot
+ExecStart=%h/.local/share/mise/shims/node src/cli.ts start
+Restart=always
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

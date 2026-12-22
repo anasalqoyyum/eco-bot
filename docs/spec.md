@@ -1,6 +1,6 @@
 # Anas' Eco: a Slack bot that starts T3 Code threads
 
-Status: 2026-12-22. The phase 0 and phase 1 code exists, without the Slack connection. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. Phase 1 has only been tested against a fake T3 Code and without Slack.
+Status: 2026-12-22. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. The phase 1 code and the sign-in reminder from phase 3 exist. `pnpm start` connects to Slack, but no request has come from Slack yet. The systemd unit is written and not installed.
 
 ## Goal
 
@@ -135,7 +135,7 @@ You ask for a check-in in plain language. The agent creates it with T3 Code's ow
 | Bot restarts during a run | Reads unfinished runs from SQLite and continues waiting. If the restart came during the launch, the bot repeats the launch as above. |
 | Hub is offline | Slack requests get no reply. This is the main cost of using one hub. |
 | Reply exceeds 12,000 characters | Posts the first part and the thread link. Slack limits `markdown_text` to 12,000 characters. |
-| T3 Code sign-in is close to expiry | Sends you a direct message 3 days before. |
+| T3 Code sign-in is close to expiry | Checks every hour. Sends you a direct message 3, 2 and 1 days before, and once after it expired. SQLite records each reminder, so a restart does not repeat it. |
 
 ## Security
 
@@ -165,11 +165,11 @@ Requests that use connected apps, such as a calendar, depend on the apps connect
 
 ## Implementation
 
-- Node 22.18 or later, TypeScript, `pnpm`. Node 22.18 runs TypeScript without a build and includes SQLite, so the bot needs neither a build step nor a native SQLite package. Node 20 has neither feature.
-- `@slack/bolt` 5.2.1 for Slack.
+- Node 22.19 or later, TypeScript, `pnpm`. This version runs TypeScript without a build and includes SQLite, so the bot needs neither a build step nor a native SQLite package. Node 20 has neither feature.
+- `@slack/socket-mode` 3.2.1 and `@slack/web-api` 8.10.0 for Slack. `@slack/bolt` builds on both, and adds Express and an OAuth server that the bot does not use.
 - `@modelcontextprotocol/client` 2.6.0 for T3 Code. It is the stable release line and replaces `@modelcontextprotocol/sdk`. It contains only the client, while `sdk` 1.32.3 also installs Express and Hono for servers. Its OAuth functions run one step at a time, which `login` needs to accept a pasted address, and its transport takes a plain function that returns the token.
 - SQLite with one table: Slack channel, Slack thread timestamp, message timestamp, environment ID, T3 thread ID, run ID and status. It also has the machine, the project and, before the launch, the text.
-- A systemd user service on the hub.
+- A systemd user service on the hub, in `deploy/eco-bot.service`.
 
 Configuration:
 
@@ -268,7 +268,7 @@ You own the personal workspace, so you can approve the app yourself. A company w
 4. Copy your Slack member ID from your profile, and the workspace ID.
 5. Invite the bot to each channel where you want to mention it.
 
-Do not paste the tokens into chat. Put them in the bot's environment file on en.
+Do not paste the tokens into chat. Put them in `~/.config/eco-bot/slack.env` on en with mode `0600`, as `ECO_BOT_SLACK_APP_TOKEN` and `ECO_BOT_SLACK_BOT_TOKEN`. The bot reads the file itself, so no other program inherits the tokens.
 
 ### 4. Approve the bot in T3 Code
 
