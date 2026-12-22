@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.ts";
 import { acceptEvent } from "./slack-event.ts";
+import type { SlackPost } from "./slack.ts";
 import type { Launched, RequestKey, Store, StoredRequest } from "./store.ts";
 import { lastRunItem, T3SignInError, T3ToolError, threadLink, type Project, type T3 } from "./t3.ts";
 import { parseTarget } from "./target.ts";
@@ -10,12 +11,7 @@ const NOTICE_AFTER_FAILURES = 3;
 const GIVE_UP_AFTER_FAILURES = 6;
 const MAX_RETRY_DELAY_MS = 60_000;
 
-export interface SlackReply {
-  readonly channel: string;
-  readonly threadTs: string;
-  /** Standard Markdown, for `markdown_text`. */
-  readonly text: string;
-}
+export type SlackReply = Required<SlackPost>;
 
 export interface BotOptions {
   readonly config: Config;
@@ -28,7 +24,10 @@ export interface BotOptions {
 }
 
 export interface Bot {
-  /** Saves the message before its first await. Settles when the request is finished, and never rejects. */
+  /**
+   * Saves the message before it returns, and throws when that fails. The promise settles when the
+   * request is finished, and never rejects.
+   */
   handle(payload: unknown): Promise<void>;
   /** Continues the requests a restart interrupted. Call it before connecting to Slack. */
   recover(): Promise<void>;
@@ -243,10 +242,10 @@ export function createBot({ config, t3, store, reply, log, sleep = delay }: BotO
     });
 
   return {
-    async handle(payload) {
+    handle(payload) {
       const message = acceptEvent(payload, config);
-      if (message === undefined || !store.add(message)) return;
-      await processSafely({
+      if (message === undefined || !store.add(message)) return Promise.resolve();
+      return processSafely({
         ...message,
         status: "received",
         machine: null,

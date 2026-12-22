@@ -1,13 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { CONFIG_PATH, loadConfig, localMcpUrl } from "./config.ts";
+import { createBot } from "./bot.ts";
 import { login } from "./login.ts";
+import { remindOfExpiry } from "./reminder.ts";
+import { createSlack } from "./slack.ts";
 import { smoke } from "./smoke.ts";
-import { readToken, saveToken } from "./state.ts";
+import { readToken, saveToken, stateDir } from "./state.ts";
+import { Store } from "./store.ts";
 import { createT3Client } from "./t3.ts";
 
+const REMINDER_INTERVAL_MS = 60 * 60 * 1000;
+
 const USAGE = `Usage:
+  pnpm start                                Connect to Slack and run the bot
   pnpm login [--remote]                     Sign in to T3 Code on this machine
   pnpm smoke <machine> [--prompt <text>]    Start a Scratch thread and print its replies
 
@@ -35,8 +43,38 @@ const print = (line: string) => console.log(line);
 
 const t3 = createT3Client({ mcpUrl, token: () => readToken() });
 
+async function start(): Promise<void> {
+  const config = loadConfig();
+  const slack = createSlack();
+  const store = new Store(join(stateDir(), "eco-bot.sqlite"));
+  const bot = createBot({ config, t3, store, reply: slack.post, log: print });
+  const remind = () =>
+    remindOfExpiry({
+      token: readToken,
+      store,
+      userIds: config.allowedUserIds,
+      post: slack.post,
+    }).catch((error: unknown) => print(`The sign-in reminder failed: ${String(error)}`));
+
+  // Reads the unfinished requests before new events arrive, and finishes them in the background.
+  void bot.recover();
+  await slack.connect(config.slackTeamId, (payload) => void bot.handle(payload));
+  print("Connected to Slack.");
+  void remind();
+  setInterval(remind, REMINDER_INTERVAL_MS);
+
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => {
+      // Runs in progress continue in T3 Code, and the next start picks them up.
+      void slack.disconnect().finally(() => process.exit(0));
+    });
+  }
+}
+
 async function main(): Promise<void> {
-  if (command === "login") {
+  if (command === "start") {
+    await start();
+  } else if (command === "login") {
     const token = await login({
       mcpUrl: values.remote ? remoteMcpUrl() : mcpUrl(),
       input: process.stdin,

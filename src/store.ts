@@ -53,7 +53,8 @@ export class Store {
         threadId TEXT,
         runId TEXT,
         PRIMARY KEY (channel, ts)
-      ) STRICT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS reminders (key TEXT PRIMARY KEY) STRICT;
     `);
   }
 
@@ -107,6 +108,14 @@ export class Store {
     return this.#db
       .prepare(`SELECT * FROM requests WHERE status <> 'done' ORDER BY ts`)
       .all() as unknown as StoredRequest[];
+  }
+
+  wasReminded(key: string): boolean {
+    return this.#db.prepare(`SELECT 1 FROM reminders WHERE key = ?`).get(key) !== undefined;
+  }
+
+  saveReminder(key: string): void {
+    this.#db.prepare(`INSERT INTO reminders (key) VALUES (?)`).run(key);
   }
 
   close(): void {

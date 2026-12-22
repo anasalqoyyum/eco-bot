@@ -5,10 +5,11 @@
   "type": "module",
   "description": "Slack bot that starts T3 Code threads",
   "engines": {
-    "node": ">=22.18"
+    "node": ">=22.19"
   },
   "packageManager": "pnpm@10.33.0",
   "scripts": {
+    "start": "node src/cli.ts start",
     "login": "node src/cli.ts login",
     "smoke": "node src/cli.ts smoke",
     "typecheck": "tsc --noEmit",
@@ -17,6 +18,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.6.0",
+    "@slack/socket-mode": "3.2.1",
+    "@slack/web-api": "8.10.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
