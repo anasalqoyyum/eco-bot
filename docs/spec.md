@@ -1,6 +1,6 @@
 # Anas' Eco: a Slack bot that starts T3 Code threads
 
-Status: draft, 2026-12-22. Nothing has been built.
+Status: 2026-12-22. The phase 0 and phase 1 code exists, without the Slack connection. No command has run against T3 Code as a signed-in client yet, because the sign-in still needs approval. Statements below about waits, retries and links come from T3 Code's source until `pnpm smoke` confirms them.
 
 ## Goal
 
@@ -47,7 +47,7 @@ Checked on this machine on 2026-12-22.
 
 - AnasAB-WSL lists an active session for en's link. The session has never been used.
 - AnasAB-WSL is offline whenever Windows sleeps or shuts down. Requests for it then fail with a message in Slack.
-- On AnasAB-WSL, T3 Code runs as a service and its MCP sign-in endpoint answers on `localhost`. I have not checked the port on en.
+- On AnasAB-WSL, T3 Code runs as a service and its MCP sign-in endpoint answers on `localhost`. On en the port was 3773 on 2026-12-22. The bot reads it from `~/.t3/userdata/server-runtime.json`, which T3 Code writes at each start.
 - `t3 environment list` on en showed these links on 2026-12-22, all with full access. The three unreachable machines are linked through Tailscale addresses. The cause has not been checked.
 - Several projects exist on both AnasAB-WSL and en. The project name alone cannot pick the machine, so a request for a project must name the machine.
 - I found no Slack bot in T3 Code. A pull request that included a Slack client was [closed without merging][slackpr].
@@ -93,6 +93,8 @@ Checked on this machine on 2026-12-22.
 - With no target, the bot uses `defaultMachine`, which is en, and a new Scratch folder.
 - The project must match one project title on that machine, ignoring case. No match or several matches returns the list of projects.
 - With an alias and no project, the bot launches with `scratch: true`.
+- A project whose repository has a remote gets a new worktree. T3 Code marks these with `repositoryIdentity`. Any other project uses the T3 Code default for that project.
+- Aliases ignore case, because phone keyboards capitalize the first word.
 - An unknown alias before a slash, such as `wls/my-app:`, returns the list of aliases. Other text before a colon is part of the prompt.
 
 ### New request
@@ -102,10 +104,14 @@ Checked on this machine on 2026-12-22.
 3. It saves the Slack channel and message timestamp in SQLite. A repeated delivery finds the saved row and stops.
 4. It calls `t3_thread_launch` with the environment, project, prompt, runtime mode and a `clientRequestId` built from the Slack channel and timestamp.
 5. It replies in the Slack thread with the machine, project and link: `https://app.t3.codes/threads/<environmentId>/<threadId>`.
-6. It calls `t3_thread_wait` in a loop. Each call waits at most 45 seconds.
-7. When the run ends, it reads the last agent message with `t3_thread_read` and posts it.
+6. It calls `t3_thread_wait` in a loop. Each call waits at most 45 seconds. T3 Code forwards a wait for a linked machine and applies the same limit there. [Source][forward]
+7. A wait does not end when the agent asks a question or needs approval. After each wait that times out, the bot reads `pendingRequestCount` with `t3_thread_read`. T3 Code's own CLI does the same. [Source][cliwait]
+8. The bot passes `untilDelegatedWorkSettled: true`. The wait then ends after the run's subagents finish, and `resultRun` names the run with the final answer.
+9. It reads the last agent message of that run with `t3_thread_read` and posts it.
 
 ### Follow-up
+
+This is phase 2. Until then, a message in a Slack thread that already has a session gets a reply that says follow-ups do not work yet.
 
 The bot looks up the Slack thread in SQLite and calls `t3_thread_send` with `mode: "queue"`. Each Slack message then gets its own run and its own reply.
 
@@ -123,10 +129,11 @@ You ask for a check-in in plain language. The agent creates it with T3 Code's ow
 
 | Case | Bot behavior |
 | --- | --- |
-| Target machine is offline | Says so in the Slack thread. It does not queue the request. |
+| Target machine is offline | Checks `t3_environment_links` before the launch and says so in the Slack thread. It does not queue the request. |
+| Target machine or T3 Code goes offline during a run | Says so once after three failed waits, keeps trying, and posts the reply when the machine answers. |
 | Agent asks a question or waits for approval | Posts "needs input" with the thread link. You answer in T3 Code. |
-| Launch response is lost | Looks up the launch by `clientRequestId` before trying again. |
-| Bot restarts during a run | Reads unfinished runs from SQLite and continues waiting. |
+| Launch response is lost | Sends the same launch once more with the same `clientRequestId`. T3 Code answers with the thread it already made. [Source][replay] A lookup first would add nothing, because an empty result can mean that the launch is still in flight. The ID is valid only within one sign-in. |
+| Bot restarts during a run | Reads unfinished runs from SQLite and continues waiting. If the restart came during the launch, the bot repeats the launch as above. |
 | Hub is offline | Slack requests get no reply. This is the main cost of using one hub. |
 | Reply exceeds 12,000 characters | Posts the first part and the thread link. Slack limits `markdown_text` to 12,000 characters. |
 | T3 Code sign-in is close to expiry | Sends you a direct message 3 days before. |
@@ -139,7 +146,8 @@ Anyone who controls an allowed Slack account can run code on all linked machines
 - Approve the bot at **Auto** in T3 Code, and pass `runtimeMode: "auto"` on every launch. If the mode is omitted, T3 Code uses the highest mode the client was approved for.
 - **Supervised** mode stalls, because the bot cannot approve permission requests.
 - Store the Slack tokens and the T3 Code token in files with mode `0600`, outside the repository.
-- Do not log prompts or replies.
+- Do not log prompts or replies. SQLite holds the text of a request until its launch succeeds, so a restart can repeat the launch. The bot then deletes it.
+- A direct message with an attached file is ignored, because Slack files are not supported yet.
 - Agent replies can contain source code. In a channel, every member can read them. Prefer direct messages for private repositories.
 
 ## What each request type depends on
@@ -158,10 +166,10 @@ Requests that use connected apps, such as a calendar, depend on the apps connect
 
 ## Implementation
 
-- Node 20 or later, TypeScript, `pnpm`.
+- Node 22.18 or later, TypeScript, `pnpm`. Node 22.18 runs TypeScript without a build and includes SQLite, so the bot needs neither a build step nor a native SQLite package. Node 20 has neither feature.
 - `@slack/bolt` 5.2.1 for Slack.
-- The official MCP TypeScript client for T3 Code. Phase 0 decides between `@modelcontextprotocol/client` 2.6.0 and `@modelcontextprotocol/sdk` 1.32.3.
-- SQLite with one table: Slack channel, Slack thread timestamp, message timestamp, environment ID, T3 thread ID, run ID and delivery status.
+- `@modelcontextprotocol/client` 2.6.0 for T3 Code. It is the stable release line and replaces `@modelcontextprotocol/sdk`. It contains only the client, while `sdk` 1.32.3 also installs Express and Hono for servers. Its OAuth functions run one step at a time, which `login` needs to accept a pasted address, and its transport takes a plain function that returns the token.
+- SQLite with one table: Slack channel, Slack thread timestamp, message timestamp, environment ID, T3 thread ID, run ID and status. It also has the machine, the project and, before the launch, the text.
 - A systemd user service on the hub.
 
 Configuration:
@@ -170,7 +178,6 @@ Configuration:
 {
   "slackTeamId": "T...",
   "allowedUserIds": ["U..."],
-  "mcpUrl": "http://localhost:<port on en>/mcp",
   "runtimeMode": "auto",
   "defaultMachine": "en",
   "machines": {
@@ -183,9 +190,13 @@ Configuration:
 }
 ```
 
+`mcpUrl` is optional and replaces the address that the bot finds by itself.
+
 ### T3 Code sign-in expires every 30 days
 
-MCP clients sign in with OAuth. The token lasts 30 days, T3 Code issues no refresh token, and only links between machines renew on use. [Source][auth] The bot therefore needs a `login` command that you run in a browser about once a month.
+MCP clients sign in with OAuth. The token lasts 30 days, T3 Code issues no refresh token, and only links between machines renew on use. [Source][auth] You therefore run `pnpm login` about once a month. The token and its expiry are in `~/.local/state/eco-bot/t3-token.json`, with mode `0600`.
+
+`pnpm login` prints a `localhost` link, which opens only in a browser on en. `pnpm login --remote` prints a link through en's T3 Connect address, which opens on any device. The resulting token should also work on `localhost`, because T3 Code does not tie a token to an address. After approval on another device, the last page fails to load, and you paste its address into the terminal. T3 Code accepts the code in it for 60 seconds. [Source][oauth]
 
 Links renew each time they are used and expire after 30 days without use.
 
@@ -262,7 +273,7 @@ Do not paste the tokens into chat. Put them in the bot's environment file on en.
 
 ### 4. Approve the bot in T3 Code
 
-After the bot is built, run its `login` command on en, approve the page in the browser and choose **Auto**.
+Run `pnpm login --remote` on en in a terminal, open the link, choose **Auto** and approve. On another device, paste the address of the last page into the terminal within 60 seconds.
 
 ## Phases
 
@@ -305,6 +316,10 @@ Decided on 2026-12-22: en is the hub because it is always on.
 [remote]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/docs/user/remote-access.md
 [auth]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/auth/EnvironmentAuth.ts#L1708-L1786
 [launch]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/mcp/toolkits/project/handlers.ts#L322
+[forward]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/peer/PeerForwarding.ts#L236-L262
+[cliwait]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/cli/thread.ts#L50-L54
+[replay]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/mcp/toolkits/project/handlers.ts#L350-L356
+[oauth]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/auth/McpOAuth.ts
 [webhook]: https://github.com/pingdotgg/t3code/blob/58bc331d9de49cf427bc391fc807abc078efef2d/apps/server/src/scheduledTasks/webhookVerification.ts
 [slackpr]: https://github.com/pingdotgg/t3code/pull/54023
 [socket]: https://docs.slack.dev/apis/events-api/using-socket-mode
