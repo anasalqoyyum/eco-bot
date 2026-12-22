@@ -1,6 +1,6 @@
 # Anas' Eco: a Slack bot that starts T3 Code threads
 
-Status: 2026-12-22. The phase 0 and phase 1 code exists, without the Slack connection. No command has run against T3 Code as a signed-in client yet, because the sign-in still needs approval. Statements below about waits, retries and links come from T3 Code's source until `pnpm smoke` confirms them.
+Status: 2026-12-22. The phase 0 and phase 1 code exists, without the Slack connection. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. Phase 1 has only been tested against a fake T3 Code and without Slack.
 
 ## Goal
 
@@ -40,12 +40,11 @@ Checked on this machine on 2026-12-22.
 | Machine | Environment ID | Linked from en | Work needed |
 | --- | --- | --- | --- |
 | en | `01ed565d-8977-4038-bcce-c6829b1d7ac6` | It is the hub | None |
-| AnasAB-WSL | `d3ee4763-87e9-45a7-a80e-4840bc259fb0` | Yes, since 2026-12-17 | Use the link before 2027-01-16, or it expires |
+| AnasAB-WSL | `d3ee4763-87e9-45a7-a80e-4840bc259fb0` | Yes, since 2026-12-17 | None while it is used at least every 30 days. The smoke test moved its expiry from 2027-01-16 to 2027-01-21 |
 | Real | `98ad62c9-5de8-40f6-ae16-22e59d3eb5aa` | Yes, unreachable | Bring it online before testing against it |
 | Real-WSL | `bf14f5df-725f-435c-8d96-f6b34bff2a48` | Yes, unreachable | Bring it online before testing against it |
 | ecologie | `47d7c8b8-1cb1-4b62-b660-e69482627703` | Yes, unreachable | Bring it online before testing against it |
 
-- AnasAB-WSL lists an active session for en's link. The session has never been used.
 - AnasAB-WSL is offline whenever Windows sleeps or shuts down. Requests for it then fail with a message in Slack.
 - On AnasAB-WSL, T3 Code runs as a service and its MCP sign-in endpoint answers on `localhost`. On en the port was 3773 on 2026-12-22. The bot reads it from `~/.t3/userdata/server-runtime.json`, which T3 Code writes at each start.
 - `t3 environment list` on en showed these links on 2026-12-22, all with full access. The three unreachable machines are linked through Tailscale addresses. The cause has not been checked.
@@ -196,7 +195,7 @@ Configuration:
 
 MCP clients sign in with OAuth. The token lasts 30 days, T3 Code issues no refresh token, and only links between machines renew on use. [Source][auth] You therefore run `pnpm login` about once a month. The token and its expiry are in `~/.local/state/eco-bot/t3-token.json`, with mode `0600`.
 
-`pnpm login` prints a `localhost` link, which opens only in a browser on en. `pnpm login --remote` prints a link through en's T3 Connect address, which opens on any device. The resulting token should also work on `localhost`, because T3 Code does not tie a token to an address. After approval on another device, the last page fails to load, and you paste its address into the terminal. T3 Code accepts the code in it for 60 seconds. [Source][oauth]
+`pnpm login` prints a `localhost` link, which opens only in a browser on en. `pnpm login --remote` prints a link through en's T3 Connect address, which opens on any device. The resulting token also works on `localhost`. After approval on another device, the last page fails to load, and you paste its address into the terminal. T3 Code accepts the code in it for 60 seconds. [Source][oauth]
 
 Links renew each time they are used and expire after 30 days without use.
 
@@ -285,7 +284,14 @@ Run `pnpm login --remote` on en in a terminal, open the link, choose **Auto** an
 | 3. Operation | systemd service, expiry warning, offline messages. | The bot survives a hub reboot. |
 | 4. Catch-up and check-ins | `catchup` and recurring check-ins. | A channel summary and a scheduled check-in both arrive in Slack. |
 
-Phase 0 comes first because I confirmed the cross-machine behavior from T3 Code's docs and source, and with read calls from this thread. I have not launched a thread on a linked machine as an outside client.
+Phase 0 results, from `pnpm smoke` on 2026-12-22 on en and on AnasAB-WSL:
+
+- Launch, wait, read and send worked on both, in **Auto** mode.
+- The same launch sent twice with one `clientRequestId` returned the same thread on both.
+- A 45-second wait on AnasAB-WSL timed out after 45.2 seconds, and the next wait returned the finished run. A linked machine needs no special handling.
+- Listing links and projects worked. No machine had two projects with the same title.
+
+Not tested: a run that asks for input, a launch in a project worktree, a connection that drops during a launch, and a machine that goes offline during a run.
 
 Tests to keep: command parsing, the allowlist, repeated Slack deliveries and restart recovery.
 
