@@ -1,11 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { Config } from "./config.ts";
+import { listMachines } from "./machines.ts";
 import { acceptEvent } from "./slack-event.ts";
 import type { Slack, SlackPost, ThreadMessage } from "./slack.ts";
 import { withThreadContext } from "./thread-context.ts";
+import { stopRuns } from "./stop.ts";
 import type { Launched, RequestKey, Store, StoredRequest } from "./store.ts";
 import { lastRunItem, T3SignInError, T3ToolError, threadLink, type Project, type T3 } from "./t3.ts";
-import { parseTarget } from "./target.ts";
+import { parseTarget, type Target } from "./target.ts";
 
 export const SLACK_TEXT_LIMIT = 12_000;
 const NOTICE_AFTER_FAILURES = 3;
@@ -114,8 +116,10 @@ export function createBot(options: BotOptions): Bot {
     }
   }
 
-  async function launch(request: StoredRequest): Promise<Launch> {
-    const target = parseTarget(request.text ?? "", config.machines);
+  async function launch(
+    request: StoredRequest,
+    target: Exclude<Target, { type: "stop" | "machines" }>,
+  ): Promise<Launch> {
     const aliases = Object.keys(config.machines).join(", ");
     if (target.type === "unknown-machine") {
       throw new Rejection(`I know no machine "${target.alias}". Machines: ${aliases}.`);
@@ -196,14 +200,13 @@ export function createBot(options: BotOptions): Bot {
     };
   }
 
-  /** What to say about a launch that did not happen. */
-  function launchFailure(error: unknown): string {
+  function failureText(error: unknown): string {
     if (error instanceof Rejection) return error.message;
     if (error instanceof T3SignInError) {
       return "My T3 Code sign-in does not work. Run `pnpm login` on the hub, then send this again.";
     }
     if (error instanceof T3ToolError) return `T3 Code could not start this: ${error.message}`;
-    return "T3 Code on the hub is not answering. Nothing was started.";
+    return "T3 Code on the hub is not answering, so I did nothing.";
   }
 
   async function targetAnswers(environmentId: string): Promise<boolean> {
@@ -225,7 +228,8 @@ export function createBot(options: BotOptions): Bot {
     return `${text}: ${threadLink(run.environmentId, run.threadId)}`;
   }
 
-  async function finalReply(run: Running): Promise<string> {
+  /** The text that ends the request, or nothing when a `stop` command reports the end. */
+  async function finalReply(run: Running): Promise<string | undefined> {
     const thread = { environmentId: run.environmentId, threadId: run.threadId };
     const link = threadLink(run.environmentId, run.threadId);
     let failures = 0;
@@ -253,6 +257,7 @@ export function createBot(options: BotOptions): Bot {
           const problem = await lastRunItem(t3, thread, result.runId, "error");
           return clip(`The run failed: ${problem?.text ?? "T3 Code gave no reason."}`, `\n\n${link}`);
         }
+        if (store.isStopping(run)) return undefined;
         return `The run was stopped (${result.status}): ${link}`;
       } catch (error) {
         failures += 1;
@@ -279,13 +284,20 @@ export function createBot(options: BotOptions): Bot {
   async function process(request: StoredRequest): Promise<void> {
     let current = request;
     if (current.status === "received") {
-      let launched: Launch;
+      const target = parseTarget(request.text ?? "", config.machines);
+      let launched: Launch | undefined;
+      let answer: string | undefined;
       try {
-        launched = await launch(current);
+        if (target.type === "stop") answer = await stopRuns(t3, store, request);
+        else if (target.type === "machines") answer = await listMachines(t3, config);
+        else launched = await launch(current, target);
       } catch (error) {
         if (!(error instanceof Rejection)) log(`${describe(request)}: ${String(error)}`);
-        await say(request, launchFailure(error));
-        store.setStatus(request, "done");
+        answer = failureText(error);
+      }
+      if (launched === undefined) {
+        if (answer !== undefined) await say(request, answer);
+        store.finish(request);
         return;
       }
       const { place, notice } = launched;
@@ -297,10 +309,11 @@ export function createBot(options: BotOptions): Bot {
     const run = current as Running;
     if (run.status === "launched") {
       await say(run, startedText(run));
-      store.setStatus(run, "waiting");
+      store.markAnnounced(run);
     }
-    await say(run, await finalReply(run));
-    store.setStatus(run, "done");
+    const ending = await finalReply(run);
+    if (ending !== undefined) await say(run, ending);
+    store.finish(run);
   }
 
   /** A Slack failure leaves the request unfinished, so the next start tries it again. */

@@ -28,6 +28,10 @@ for (const [name, text, expected] of [
   ["unknown alias before a slash", "wls/my-app: hi", { type: "unknown-machine", alias: "wls" }],
   ["target without a prompt", "wsl/my-app:", { type: "empty" }],
   ["nothing", "  ", { type: "empty" }],
+  ["the stop command", " Stop\n", { type: "stop" }],
+  ["the machines command", "machines", { type: "machines" }],
+  ["a prompt that starts with stop", "stop the nginx container", request(undefined, "stop the nginx container")],
+  ["a command after a machine", "wsl: stop", request("wsl", "stop")],
 ] as const) {
   test(`target: ${name}`, () => assert.deepEqual(parse(text), expected));
 }

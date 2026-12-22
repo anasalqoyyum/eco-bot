@@ -4,11 +4,12 @@ import type { SlackMessage } from "./slack-event.ts";
 
 /**
  * received: saved, and the launch may or may not have reached T3 Code.
- * launched: the thread exists, and its link may not be in Slack yet.
- * waiting: the link is in Slack.
+ * launched: the thread exists, and that may not be announced in Slack yet.
+ * waiting: the start is announced in Slack.
+ * stopping: a `stop` command is ending the run, and reports it.
  * done: the last reply is in Slack.
  */
-export type Status = "received" | "launched" | "waiting" | "done";
+export type Status = "received" | "launched" | "waiting" | "stopping" | "done";
 
 export interface StoredRequest {
   readonly channel: string;
@@ -92,10 +93,62 @@ export class Store {
       );
   }
 
-  setStatus({ channel, ts }: RequestKey, status: "waiting" | "done"): void {
+  finish({ channel, ts }: RequestKey): void {
     this.#db
-      .prepare(`UPDATE requests SET status = ?, text = NULL WHERE channel = ? AND ts = ?`)
-      .run(status, channel, ts);
+      .prepare(`UPDATE requests SET status = 'done', text = NULL WHERE channel = ? AND ts = ?`)
+      .run(channel, ts);
+  }
+
+  /** Each move applies only from its own status, because a run and a `stop` can overlap. */
+  #move(keys: ReadonlyArray<RequestKey>, from: Status, to: Status): void {
+    const update = this.#db.prepare(
+      `UPDATE requests SET status = ? WHERE channel = ? AND ts = ? AND status = ?`,
+    );
+    for (const { channel, ts } of keys) update.run(to, channel, ts, from);
+  }
+
+  markAnnounced(key: RequestKey): void {
+    this.#move([key], "launched", "waiting");
+  }
+
+  markStopping(keys: ReadonlyArray<RequestKey>): void {
+    this.#move(keys, "launched", "stopping");
+    this.#move(keys, "waiting", "stopping");
+  }
+
+  undoStopping(keys: ReadonlyArray<RequestKey>): void {
+    this.#move(keys, "stopping", "waiting");
+  }
+
+  isStopping({ channel, ts }: RequestKey): boolean {
+    return (
+      this.#db
+        .prepare(`SELECT 1 FROM requests WHERE channel = ? AND ts = ? AND status = 'stopping'`)
+        .get(channel, ts) !== undefined
+    );
+  }
+
+  /** The unfinished runs in this Slack thread. */
+  activeRuns(channel: string, threadTs: string): (Launched & RequestKey)[] {
+    return this.#db
+      .prepare(
+        `SELECT channel, ts, machine, project, environmentId, threadId, runId FROM requests
+         WHERE channel = ? AND threadTs = ? AND status IN ('launched', 'waiting', 'stopping')
+         ORDER BY ts`,
+      )
+      .all(channel, threadTs) as unknown as (Launched & RequestKey)[];
+  }
+
+  /** Whether another request in this Slack thread has not reached T3 Code yet. */
+  isLaunching(channel: string, threadTs: string, exceptTs: string): boolean {
+    return (
+      this.#db
+        .prepare(
+          `SELECT 1 FROM requests
+           WHERE channel = ? AND threadTs = ? AND ts <> ? AND status = 'received'`,
+        )
+        .get(channel, threadTs, exceptTs) !== undefined
+    );
   }
 
   /** The newest request in this Slack thread that has a T3 Code thread. */

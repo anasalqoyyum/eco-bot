@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { CONFIG_PATH, loadConfig, localMcpUrl } from "./config.ts";
+import { configPath, loadConfig, localMcpUrl } from "./config.ts";
 import { createBot } from "./bot.ts";
+import { acquireLock } from "./lock.ts";
 import { login } from "./login.ts";
 import { remindOfExpiry } from "./reminder.ts";
 import { createSlack } from "./slack.ts";
@@ -31,7 +32,7 @@ function remoteMcpUrl(): string {
 
 /** `login` comes before the config exists on a new machine, so it is optional here. */
 function mcpUrl(): string {
-  return (existsSync(CONFIG_PATH) ? loadConfig().mcpUrl : undefined) ?? localMcpUrl();
+  return (existsSync(configPath()) ? loadConfig().mcpUrl : undefined) ?? localMcpUrl();
 }
 
 const { positionals, values } = parseArgs({
@@ -46,6 +47,8 @@ const t3 = createT3Client({ mcpUrl, token: () => readToken() });
 async function start(): Promise<void> {
   const config = loadConfig();
   const slack = createSlack();
+  // Two copies would both post the replies of the runs they recover.
+  const lock = acquireLock(join(stateDir(), "eco-bot.lock"));
   const store = new Store(join(stateDir(), "eco-bot.sqlite"));
   const bot = createBot({
     config,
@@ -73,7 +76,10 @@ async function start(): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
       // Runs in progress continue in T3 Code, and the next start picks them up.
-      void slack.disconnect().finally(() => process.exit(0));
+      void slack.disconnect().finally(() => {
+        lock.release();
+        process.exit(0);
+      });
     });
   }
 }

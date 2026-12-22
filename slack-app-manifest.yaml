@@ -4,7 +4,7 @@ display_information:
   name: "Anas' Eco"
   description: "Anas' Eco turns Slack messages into agent sessions on Anas' own machines and posts the results back in the thread."
   long_description: |-
-    Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread, with a link to the full session.
+    Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread.
 
     What to send it
     • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" to choose where it runs.

@@ -58,6 +58,9 @@ function setup(t: TestContext, overrides: Partial<T3> = {}, options: SetupOption
       sends.push(input);
       return { threadId: input.threadId, runId: "run-1", delivery: "started" };
     },
+    stop: async () => ({ runId: null, status: "no_active_run" }),
+    queuedRuns: async () => [],
+    cancelQueued: async () => {},
     links: async () => ({
       environmentId: HUB,
       links: [{ environmentId: WSL, label: "WSL", status: "reachable", expiresAt: "" }],
@@ -242,6 +245,14 @@ test("stops waiting when T3 Code answers but refuses the wait", async (t) => {
   assert.deepEqual(store.unfinished(), []);
 });
 
+test("machines answers without starting a session", async (t) => {
+  const { bot, launches, store, texts } = setup(t);
+  await bot.handle(mention("<@UBOT> machines"));
+  assert.equal(launches.length, 0);
+  assert.match(texts()[0]!, /^\*\*en\*\* \(default\): online/);
+  assert.deepEqual(store.unfinished(), []);
+});
+
 test("posts the thread link when the config asks for it", async (t) => {
   const { bot, texts } = setup(t, {}, { config: { postThreadLink: true } });
   await bot.handle(mention("hi"));
@@ -349,6 +360,9 @@ async function interrupt(path: string, step: "launch" | "link" | "wait") {
       links: async () => ({ environmentId: HUB, links: [] }),
       read: hang,
       send: hang,
+      stop: hang,
+      queuedRuns: hang,
+      cancelQueued: hang,
       projects: hang,
     },
     readThread: hang,

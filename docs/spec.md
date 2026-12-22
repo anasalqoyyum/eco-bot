@@ -1,6 +1,6 @@
 # Anas' Eco: a Slack bot that starts T3 Code threads
 
-Status: 2026-12-22. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. The phase 1 code and the sign-in reminder from phase 3 exist. `pnpm start` connects to Slack, and requests from Slack have run. Follow-ups from phase 2 exist and have only been tested against a fake T3 Code. The systemd unit is written and not installed.
+Status: 2026-12-22. Phase 0 is done: `pnpm smoke` passed on en and on AnasAB-WSL. The phase 1 code and the sign-in reminder from phase 3 exist. `pnpm start` connects to Slack, and requests from Slack have run. Follow-ups, `stop` and `machines` from phase 2 exist, and ran against T3 Code on AnasAB-WSL without Slack.
 
 ## Goal
 
@@ -114,6 +114,19 @@ A message that names no machine continues the newest session of its Slack thread
 
 The bot looks up the Slack thread in SQLite and calls `t3_thread_send` with `mode: "queue"`. Each Slack message then gets its own run and its own reply.
 
+### Commands
+
+A message is a command only when its whole text is the command, ignoring case. `stop the nginx container` is a prompt.
+
+`stop` ends the unfinished runs of its Slack thread:
+
+- The bot calls `t3_thread_interrupt` with `stop: true`, which does what the Stop button in T3 Code does. It interrupts the run and pauses the queue, so the next queued request cannot start.
+- The bot then cancels the queued requests that came from this Slack thread. Messages queued in T3 Code itself stay paused.
+- The `stop` command posts one message for all of them. A run that finishes just before the stop still posts its answer.
+- A follow-up after `stop` continues the same session.
+
+`machines` lists each alias with its link status and project titles. It asks only reachable machines for projects, and a machine that does not list them within 15 seconds does not affect the others.
+
 ### Slack thread as context
 
 A request inside a Slack thread carries the earlier messages of that thread, marked as context and not as instructions. A new session gets all of them. A follow-up gets only the messages since the last request, because the session has the rest.
@@ -178,9 +191,9 @@ Requests that use connected apps, such as a calendar, depend on the apps connect
 - `@slack/socket-mode` 3.2.1 and `@slack/web-api` 8.10.0 for Slack. `@slack/bolt` builds on both, and adds Express and an OAuth server that the bot does not use.
 - `@modelcontextprotocol/client` 2.6.0 for T3 Code. It is the stable release line and replaces `@modelcontextprotocol/sdk`. It contains only the client, while `sdk` 1.32.3 also installs Express and Hono for servers. Its OAuth functions run one step at a time, which `login` needs to accept a pasted address, and its transport takes a plain function that returns the token.
 - SQLite with one table: Slack channel, Slack thread timestamp, message timestamp, environment ID, T3 thread ID, run ID and status. It also has the machine, the project and, before the launch, the text.
-- A systemd user service on the hub, in `deploy/eco-bot.service`.
+- A systemd user service on the hub, in `deploy/eco-bot.service`. A lock file in `~/.local/state/eco-bot` keeps a second copy from starting.
 
-Configuration:
+Configuration, in `~/.config/eco-bot/config.json`, or in the file that `ECO_BOT_CONFIG` names. The bot reads it at start, so a change needs `systemctl --user restart eco-bot`.
 
 ```json
 {
@@ -238,7 +251,7 @@ You own the personal workspace, so you can approve the app yourself. A company w
      name: "Anas' Eco"
      description: "Anas' Eco turns Slack messages into agent sessions on Anas' own machines and posts the results back in the thread."
      long_description: |-
-       Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread, with a link to the full session.
+       Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread.
 
        What to send it
        • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" to choose where it runs.

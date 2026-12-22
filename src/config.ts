@@ -22,10 +22,25 @@ export const Config = z
   });
 export type Config = z.infer<typeof Config>;
 
-export const CONFIG_PATH = process.env.ECO_BOT_CONFIG || "config.json";
+/** Holds `config.json` and `slack.env`. */
+export function configDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "eco-bot");
+}
 
-export function loadConfig(path = CONFIG_PATH): Config {
-  const parsed = Config.safeParse(JSON.parse(readFileSync(path, "utf8")));
+export function configPath(env: NodeJS.ProcessEnv = process.env): string {
+  return env.ECO_BOT_CONFIG || join(configDir(env), "config.json");
+}
+
+export function loadConfig(path = configPath()): Config {
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    throw new Error(`Cannot read ${path}. Copy config.example.json there and fill it in.`, {
+      cause: error,
+    });
+  }
+  const parsed = Config.safeParse(JSON.parse(text));
   if (!parsed.success) throw new Error(`${path} is invalid:\n${z.prettifyError(parsed.error)}`);
   return parsed.data;
 }

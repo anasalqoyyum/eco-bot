@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient } from "@slack/web-api";
 import * as z from "zod";
+import { configDir } from "./config.ts";
 import { plainText } from "./slack-event.ts";
 
 const Tokens = z.object({
@@ -14,11 +14,7 @@ const Tokens = z.object({
 
 /** Keeps the tokens out of `process.env`, so child processes do not inherit them. */
 function readTokens(): z.infer<typeof Tokens> {
-  const path = join(
-    process.env.XDG_CONFIG_HOME || join(homedir(), ".config"),
-    "eco-bot",
-    "slack.env",
-  );
+  const path = join(configDir(), "slack.env");
   const parsed = Tokens.safeParse(parseEnv(readFileSync(path, "utf8")));
   if (!parsed.success) throw new Error(`${path} is invalid:\n${z.prettifyError(parsed.error)}`);
   return parsed.data;

@@ -9,6 +9,7 @@ import type { Token } from "./state.ts";
 
 const MAX_WAIT_MS = 45_000;
 const CALL_TIMEOUT_MS = 90_000;
+const LIST_TIMEOUT_MS = 15_000;
 const PAGE_SIZE = 100;
 const MAX_ITEM_CHARS = 20_000;
 
@@ -48,6 +49,14 @@ export type ReadResult = z.infer<typeof ReadResult>;
 
 const SendResult = z.object({ threadId: z.string(), runId: z.string(), delivery: z.string() });
 export type SendResult = z.infer<typeof SendResult>;
+
+const StopResult = z.object({ runId: z.string().nullable(), status: Status });
+export type StopResult = z.infer<typeof StopResult>;
+
+const QueuePage = z.object({
+  items: z.array(z.object({ queuedRunId: z.string() })),
+  nextCursor: z.number().nullable(),
+});
 
 const LinksResult = z.object({
   environmentId: z.string(),
@@ -100,6 +109,10 @@ export interface T3 {
     input: ThreadRef & { view?: "messages" | "activity"; beforePosition?: number; limit?: number },
   ): Promise<ReadResult>;
   send(input: ThreadRef & { message: string; clientRequestId: string }): Promise<SendResult>;
+  /** Interrupts the active run and pauses the queue, as the Stop button in T3 Code does. */
+  stop(input: ThreadRef & { clientRequestId: string }): Promise<StopResult>;
+  queuedRuns(input: ThreadRef): Promise<string[]>;
+  cancelQueued(input: ThreadRef & { runId: string }): Promise<void>;
   links(): Promise<LinksResult>;
   projects(environmentId?: string): Promise<Project[]>;
 }
@@ -112,7 +125,12 @@ export interface T3ClientOptions {
 }
 
 export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
-  async function call<T>(name: string, args: object, result: z.ZodType<T>): Promise<T> {
+  async function call<T>(
+    name: string,
+    args: object,
+    result: z.ZodType<T>,
+    timeout = CALL_TIMEOUT_MS,
+  ): Promise<T> {
     const current = token();
     if (current === undefined) throw new T3SignInError("Not signed in to T3 Code. Run `pnpm login`.");
     const client = new Client({ name: "eco-bot", version: "0.1.0" });
@@ -124,7 +142,7 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
       );
       const response = await client.callTool(
         { name, arguments: { ...args } },
-        { timeout: CALL_TIMEOUT_MS },
+        { timeout },
       );
       if (response.isError) {
         const text = response.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
@@ -173,6 +191,24 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
     read: ({ limit = PAGE_SIZE, ...input }) =>
       call("t3_thread_read", { ...input, limit, maxCharsPerItem: MAX_ITEM_CHARS }, ReadResult),
     send: (input) => call("t3_thread_send", { ...input, mode: "queue" }, SendResult),
+    stop: (input) => call("t3_thread_interrupt", { ...input, stop: true }, StopResult),
+    async queuedRuns(input) {
+      const runIds: string[] = [];
+      let cursor: number | null = 0;
+      while (cursor !== null) {
+        const page: z.infer<typeof QueuePage> = await call(
+          "t3_queue",
+          { ...input, action: "list", cursor, limit: PAGE_SIZE },
+          QueuePage,
+        );
+        runIds.push(...page.items.map((item) => item.queuedRunId));
+        cursor = page.nextCursor;
+      }
+      return runIds;
+    },
+    async cancelQueued({ runId, ...input }) {
+      await call("t3_queue", { ...input, action: "cancel", queuedRunId: runId }, z.unknown());
+    },
     links: () => call("t3_environment_links", {}, LinksResult),
     async projects(environmentId) {
       const projects: Project[] = [];
@@ -182,6 +218,7 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
           "t3_project_list",
           { environmentId, cursor, limit: PAGE_SIZE },
           ProjectPage,
+          LIST_TIMEOUT_MS,
         );
         projects.push(...page.projects);
         cursor = page.nextCursor;
