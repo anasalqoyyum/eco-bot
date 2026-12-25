@@ -4,6 +4,7 @@ import { buildCatchupPrompt } from "./catchup.ts";
 import type { Config } from "./config.ts";
 import { listMachines } from "./machines.ts";
 import {
+  fallbackRuntimeModeFromError,
   isUsageLimitError,
   resolveModelChain,
   resolveModelSelection,
@@ -353,6 +354,26 @@ export function createBot(options: BotOptions): Bot {
     }
   }
 
+  async function launchOne(input: Parameters<T3["launch"]>[0]) {
+    try {
+      return await twice(() => t3.launch(input));
+    } catch (error) {
+      if (error instanceof T3ToolError) {
+        const lowerMode = fallbackRuntimeModeFromError(input.runtimeMode, error.message);
+        if (lowerMode !== undefined) {
+          return await twice(() =>
+            t3.launch({
+              ...input,
+              runtimeMode: lowerMode,
+              clientRequestId: `${input.clientRequestId}:mode:${lowerMode}`,
+            }),
+          );
+        }
+      }
+      throw error;
+    }
+  }
+
   async function launchWithFallback(input: {
     readonly environmentId: string;
     readonly project?: Project;
@@ -366,25 +387,21 @@ export function createBot(options: BotOptions): Bot {
   }) {
     const { chain, modelSelection, ...base } = input;
     if (modelSelection !== undefined || chain.length === 0) {
-      const launched = await twice(() =>
-        t3.launch({
-          ...base,
-          ...(modelSelection === undefined ? {} : { modelSelection }),
-        }),
-      );
+      const launched = await launchOne({
+        ...base,
+        ...(modelSelection === undefined ? {} : { modelSelection }),
+      });
       return { launched, fallback: undefined };
     }
     let lastError: unknown;
     for (let index = 0; index < chain.length; index += 1) {
       const candidate = chain[index]!;
       try {
-        const launched = await twice(() =>
-          t3.launch({
-            ...base,
-            modelSelection: candidate.selection,
-            clientRequestId: index === 0 ? base.clientRequestId : `${base.clientRequestId}:m${index}`,
-          }),
-        );
+        const launched = await launchOne({
+          ...base,
+          modelSelection: candidate.selection,
+          clientRequestId: index === 0 ? base.clientRequestId : `${base.clientRequestId}:m${index}`,
+        });
         const remaining = chain.slice(index + 1);
         return {
           launched,

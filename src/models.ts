@@ -1,7 +1,38 @@
-import type { ModelPreference } from "./config.ts";
+import type { ModelPreference, RuntimeMode } from "./config.ts";
 import type { CapabilityProvider, ModelSelection } from "./t3.ts";
 
 const EFFORT_OPTION_IDS = ["effort", "thought_level", "reasoningEffort"] as const;
+const MODE_ORDER: ReadonlyArray<RuntimeMode> = [
+  "approval-required",
+  "auto-accept-edits",
+  "auto",
+  "full-access",
+];
+
+/**
+ * Picks the highest runtime mode offered by a provider that does not exceed `requested`.
+ * When `t3_thread_launch` rejects a mode, parses the `Use one of: ...` list from the error.
+ */
+export function fallbackRuntimeModeFromError(
+  requested: RuntimeMode,
+  errorMessage: string,
+): RuntimeMode | undefined {
+  if (!/does not offer runtime mode/i.test(errorMessage)) return undefined;
+  const match = /Use one of:\s*([^.\n]+)/i.exec(errorMessage);
+  if (match === null) return undefined;
+  const offered = new Set(
+    match[1]!
+      .split(",")
+      .map((part) => part.trim())
+      .filter(Boolean),
+  );
+  const requestedIndex = MODE_ORDER.indexOf(requested);
+  for (let index = requestedIndex - 1; index >= 0; index -= 1) {
+    const candidate = MODE_ORDER[index]!;
+    if (offered.has(candidate)) return candidate;
+  }
+  return undefined;
+}
 
 const USAGE_LIMIT_PATTERN =
   /\b(rate[- ]?limit|usage[- ]?limit|quota|out of credits?|insufficient[_ ]credits?|credits? exhausted|capacity|too many requests|429|limit reached|usage empty|usage exhausted)\b/i;

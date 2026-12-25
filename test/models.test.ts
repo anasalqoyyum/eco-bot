@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createBot, type SlackReply } from "../src/bot.ts";
-import { isUsageLimitError, resolveModelChain, resolveModelSelection } from "../src/models.ts";
+import {
+  fallbackRuntimeModeFromError,
+  isUsageLimitError,
+  resolveModelChain,
+  resolveModelSelection,
+} from "../src/models.ts";
 import { Store } from "../src/store.ts";
 import type { CapabilityProvider, LaunchInput, ModelSelection, ReadResult } from "../src/t3.ts";
 import { parseTarget } from "../src/target.ts";
@@ -143,6 +148,20 @@ test("resolveModelChain maps effort to each provider's option id and matches pro
   assert.equal(isUsageLimitError("Claude API rate limit reached. Try again later."), true);
   assert.equal(isUsageLimitError("Out of credits"), true);
   assert.equal(isUsageLimitError("SyntaxError: unexpected token"), false);
+  assert.equal(
+    fallbackRuntimeModeFromError(
+      "auto",
+      "Provider antigravity does not offer runtime mode auto. Use one of: approval-required, auto-accept-edits, full-access.",
+    ),
+    "auto-accept-edits",
+  );
+  assert.equal(
+    fallbackRuntimeModeFromError(
+      "approval-required",
+      "Provider antigravity does not offer runtime mode auto. Use one of: approval-required, auto-accept-edits, full-access.",
+    ),
+    undefined,
+  );
 });
 
 test("bot launches with resolved modelSelection and rejects unknown models with offered list", async (t: TestContext) => {
