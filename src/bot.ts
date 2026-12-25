@@ -3,7 +3,12 @@ import { AttachmentError, prepareSlackFiles } from "./attachments.ts";
 import { buildCatchupPrompt } from "./catchup.ts";
 import type { Config } from "./config.ts";
 import { listMachines } from "./machines.ts";
-import { resolveModelSelection } from "./models.ts";
+import {
+  isUsageLimitError,
+  resolveModelChain,
+  resolveModelSelection,
+  type ResolvedFallbackModel,
+} from "./models.ts";
 import { createProgressUpdater, describeRunProgress, type ProgressUpdater } from "./progress.ts";
 import { formatPendingQuestions, parseQuestionAnswers } from "./questions.ts";
 import { acceptEvent } from "./slack-event.ts";
@@ -24,6 +29,7 @@ import { withThreadContext } from "./thread-context.ts";
 
 export const SLACK_TEXT_LIMIT = 12_000;
 const DEFAULT_CATCHUP_PERIOD_MS = 24 * 60 * 60 * 1000;
+const MODEL_COOLDOWN_MS = 10 * 60 * 1000;
 const NOTICE_AFTER_FAILURES = 3;
 const GIVE_UP_AFTER_FAILURES = 6;
 const MAX_RETRY_DELAY_MS = 60_000;
@@ -58,10 +64,18 @@ export interface Bot {
 /** Ends a request with a reply instead of a launch. */
 class Rejection extends Error {}
 
+interface FallbackState {
+  current: ResolvedFallbackModel;
+  readonly remaining: ResolvedFallbackModel[];
+  readonly message: string;
+  readonly clientRequestId: string;
+}
+
 interface Launch {
   readonly place: Launched;
   /** Replaces the usual "Started on" message. */
   readonly notice?: string;
+  readonly fallback?: FallbackState;
 }
 
 type Running = StoredRequest & {
@@ -87,6 +101,35 @@ export function createBot(options: BotOptions): Bot {
   } = options;
   const progress: ProgressUpdater | undefined =
     update === undefined ? undefined : createProgressUpdater({ update, log, now });
+  const cooledDown = new Map<string, number>();
+
+  const cooldownKey = (environmentId: string, selection: ModelSelection) =>
+    `${environmentId}:${selection.instanceId}:${selection.model}`;
+
+  const markCooledDown = (environmentId: string, selection: ModelSelection) => {
+    cooledDown.set(cooldownKey(environmentId, selection), now() + MODEL_COOLDOWN_MS);
+  };
+
+  async function resolveFallbackChain(environmentId: string): Promise<ResolvedFallbackModel[]> {
+    const preferences = config.models;
+    if (preferences === undefined || preferences.length === 0) return [];
+    try {
+      const catalog = await t3.capabilities(environmentId);
+      const chain = resolveModelChain(preferences, catalog.providers);
+      if (chain.length <= 1) return chain;
+      const currentTime = now();
+      const fresh = chain.filter(
+        (entry) => (cooledDown.get(cooldownKey(environmentId, entry.selection)) ?? 0) <= currentTime,
+      );
+      const cooling = chain.filter(
+        (entry) => (cooledDown.get(cooldownKey(environmentId, entry.selection)) ?? 0) > currentTime,
+      );
+      return [...fresh, ...cooling];
+    } catch (error) {
+      log(`capabilities(${environmentId}): failed to resolve default models: ${String(error)}`);
+      return [];
+    }
+  }
 
   const say = async (
     request: Pick<StoredRequest, "channel" | "threadTs">,
@@ -251,16 +294,15 @@ export function createBot(options: BotOptions): Bot {
       ...(periodLabel === undefined ? {} : { periodLabel }),
     });
     const clientRequestId = `slack:${request.channel}:${request.ts}`;
-    const launched = await twice(() =>
-      t3.launch({
-        environmentId,
-        title: isThread ? "Slack thread catch-up" : `Slack channel catch-up (${periodLabel})`,
-        message: prompt,
-        // Channel and thread messages may include untrusted text from other people.
-        runtimeMode: "approval-required",
-        clientRequestId,
-      }),
-    );
+    const chain = await resolveFallbackChain(environmentId);
+    const { launched, fallback } = await launchWithFallback({
+      environmentId,
+      title: isThread ? "Slack thread catch-up" : `Slack channel catch-up (${periodLabel})`,
+      message: prompt,
+      runtimeMode: "approval-required",
+      clientRequestId,
+      chain,
+    });
     if (launched.runId === null) {
       throw new Rejection(
         `T3 Code created the thread but started no run: ${threadLink(environmentId, launched.threadId)}`,
@@ -283,6 +325,7 @@ export function createBot(options: BotOptions): Bot {
     return {
       place,
       notice: `Summarizing ${scopeText} on **${machine}**${linkSuffix}${cutNotice}`,
+      ...(fallback === undefined ? {} : { fallback }),
     };
   }
 
@@ -308,6 +351,60 @@ export function createBot(options: BotOptions): Bot {
       }
       throw error;
     }
+  }
+
+  async function launchWithFallback(input: {
+    readonly environmentId: string;
+    readonly project?: Project;
+    readonly title: string;
+    readonly message: string;
+    readonly runtimeMode: Config["runtimeMode"];
+    readonly clientRequestId: string;
+    readonly modelSelection?: ModelSelection;
+    readonly attachments?: ReadonlyArray<import("./t3.ts").T3Attachment>;
+    readonly chain: ReadonlyArray<ResolvedFallbackModel>;
+  }) {
+    const { chain, modelSelection, ...base } = input;
+    if (modelSelection !== undefined || chain.length === 0) {
+      const launched = await twice(() =>
+        t3.launch({
+          ...base,
+          ...(modelSelection === undefined ? {} : { modelSelection }),
+        }),
+      );
+      return { launched, fallback: undefined };
+    }
+    let lastError: unknown;
+    for (let index = 0; index < chain.length; index += 1) {
+      const candidate = chain[index]!;
+      try {
+        const launched = await twice(() =>
+          t3.launch({
+            ...base,
+            modelSelection: candidate.selection,
+            clientRequestId: index === 0 ? base.clientRequestId : `${base.clientRequestId}:m${index}`,
+          }),
+        );
+        const remaining = chain.slice(index + 1);
+        return {
+          launched,
+          fallback: {
+            current: candidate,
+            remaining,
+            message: base.message,
+            clientRequestId: base.clientRequestId,
+          } satisfies FallbackState,
+        };
+      } catch (error) {
+        if (error instanceof T3ToolError && isUsageLimitError(error.message) && index + 1 < chain.length) {
+          markCooledDown(base.environmentId, candidate.selection);
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
   }
 
   async function launch(
@@ -349,6 +446,7 @@ export function createBot(options: BotOptions): Bot {
           leftOut,
         ) + preparedFiles.inlinedText;
       const { environmentId, threadId } = previous;
+      const chain = await resolveFallbackChain(environmentId);
       const sent = await twice(() =>
         preparedFiles.attachments.length > 0
           ? t3.sendAttachments({
@@ -360,11 +458,21 @@ export function createBot(options: BotOptions): Bot {
             })
           : t3.send({ environmentId, threadId, message, clientRequestId }),
       );
+      const fallback: FallbackState | undefined =
+        chain.length > 1
+          ? {
+              current: chain[0]!,
+              remaining: chain.slice(1),
+              message,
+              clientRequestId,
+            }
+          : undefined;
       return {
         place: { ...previous, runId: sent.runId },
         notice:
           `Continuing on **${previous.machine}**.` +
           (leftOut === 0 ? "" : ` I left out new messages from other people: ${leftOut}.`),
+        ...(fallback === undefined ? {} : { fallback }),
       };
     }
 
@@ -384,20 +492,20 @@ export function createBot(options: BotOptions): Bot {
     const messages = await earlierMessages(request);
     const supervised = messages.some(isOutsider);
     const fullMessage = withThreadContext(prompt, messages, request.ts) + preparedFiles.inlinedText;
+    const chain = modelSelection === undefined ? await resolveFallbackChain(environmentId) : [];
     // T3 Code answers a repeated clientRequestId with the thread it already made.
-    const launched = await twice(() =>
-      t3.launch({
-        environmentId,
-        ...(project === undefined ? {} : { project }),
-        ...(modelSelection === undefined ? {} : { modelSelection }),
-        ...(preparedFiles.attachments.length === 0 ? {} : { attachments: preparedFiles.attachments }),
-        title: prompt.split("\n", 1)[0]!.slice(0, 80),
-        message: fullMessage,
-        // An instruction in someone else's message must not run a command by itself.
-        runtimeMode: supervised ? "approval-required" : config.runtimeMode,
-        clientRequestId,
-      }),
-    );
+    const { launched, fallback } = await launchWithFallback({
+      environmentId,
+      ...(project === undefined ? {} : { project }),
+      ...(modelSelection === undefined ? {} : { modelSelection }),
+      ...(preparedFiles.attachments.length === 0 ? {} : { attachments: preparedFiles.attachments }),
+      title: prompt.split("\n", 1)[0]!.slice(0, 80),
+      message: fullMessage,
+      // An instruction in someone else's message must not run a command by itself.
+      runtimeMode: supervised ? "approval-required" : config.runtimeMode,
+      clientRequestId,
+      chain,
+    });
     if (launched.runId === null) {
       throw new Rejection(
         `T3 Code created the thread but started no run: ${threadLink(environmentId, launched.threadId)}`,
@@ -411,12 +519,17 @@ export function createBot(options: BotOptions): Bot {
       runId: launched.runId,
     };
     const modelSuffix = modelSelection === undefined ? undefined : modelSelection.model;
-    if (!supervised && modelSuffix === undefined) return { place };
+    if (!supervised && modelSuffix === undefined) {
+      return { place, ...(fallback === undefined ? {} : { fallback }) };
+    }
     const startLine = startedText(place, modelSuffix);
-    if (!supervised) return { place, notice: startLine };
+    if (!supervised) {
+      return { place, notice: startLine, ...(fallback === undefined ? {} : { fallback }) };
+    }
     return {
       place,
       notice: `${startLine} Other people wrote in this Slack thread, so each command needs your approval in T3 Code.`,
+      ...(fallback === undefined ? {} : { fallback }),
     };
   }
 
@@ -453,7 +566,8 @@ export function createBot(options: BotOptions): Bot {
   }
 
   /** The text that ends the request, or nothing when a `stop` command reports the end. */
-  async function finalReply(run: Running): Promise<string | undefined> {
+  async function finalReply(initialRun: Running, fallback?: FallbackState): Promise<string | undefined> {
+    let run = initialRun;
     const thread = { environmentId: run.environmentId, threadId: run.threadId };
     const link = threadLink(run.environmentId, run.threadId);
     const startedAt = now();
@@ -464,6 +578,7 @@ export function createBot(options: BotOptions): Bot {
         : [],
     );
     let failures = 0;
+    let fallbackAttempts = 0;
     let askedForApproval = false;
     let editedProgress = false;
 
@@ -555,6 +670,32 @@ export function createBot(options: BotOptions): Bot {
           }
           if (result.status === "failed") {
             const problem = await lastRunItem(t3, thread, result.runId, "error");
+            if (
+              fallback !== undefined &&
+              fallback.remaining.length > 0 &&
+              isUsageLimitError(problem?.text)
+            ) {
+              const previous = fallback.current;
+              markCooledDown(run.environmentId, previous.selection);
+              const next = fallback.remaining.shift()!;
+              fallback.current = next;
+              fallbackAttempts += 1;
+              await say(
+                run,
+                `\`${previous.display}\` hit its usage limit. Falling back to \`${next.display}\`.`,
+              );
+              await t3.configure({ ...thread, modelSelection: next.selection });
+              const resent = await twice(() =>
+                t3.send({
+                  ...thread,
+                  message: fallback.message,
+                  clientRequestId: `${fallback.clientRequestId}:fallback:${fallbackAttempts}`,
+                }),
+              );
+              store.updateRunId(run, resent.runId);
+              run = { ...run, runId: resent.runId };
+              continue;
+            }
             return clip(`The run failed: ${problem?.text ?? "T3 Code gave no reason."}`, `\n\n${link}`);
           }
           if (store.isStopping(run)) return undefined;
@@ -586,6 +727,7 @@ export function createBot(options: BotOptions): Bot {
 
   async function process(request: StoredRequest): Promise<void> {
     let current = request;
+    let fallback: FallbackState | undefined;
     if (current.status === "received") {
       const hasFiles = (request.files?.length ?? 0) > 0;
       const target = parseTarget(request.text ?? "", config.machines, hasFiles);
@@ -621,6 +763,7 @@ export function createBot(options: BotOptions): Bot {
         return;
       }
       const { place, notice } = launched;
+      fallback = launched.fallback;
       const status = notice === undefined ? "launched" : "waiting";
       store.saveLaunch(request, place, status);
       current = { ...current, ...place, status };
@@ -642,7 +785,7 @@ export function createBot(options: BotOptions): Bot {
       }
       store.markAnnounced(run);
     }
-    const ending = await finalReply(run);
+    const ending = await finalReply(run, fallback);
     if (ending !== undefined) await say(run, ending);
     store.finish(run);
   }

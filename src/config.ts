@@ -6,6 +6,14 @@ import * as z from "zod";
 export const RuntimeMode = z.enum(["approval-required", "auto-accept-edits", "auto", "full-access"]);
 export type RuntimeMode = z.infer<typeof RuntimeMode>;
 
+export const ModelPreference = z.strictObject({
+  provider: z.string().min(1).optional(),
+  model: z.string().min(1),
+  effort: z.string().min(1).optional(),
+  options: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
+});
+export type ModelPreference = z.infer<typeof ModelPreference>;
+
 export const Config = z
   .strictObject({
     slackTeamId: z.string().min(1),
@@ -15,6 +23,7 @@ export const Config = z
     postThreadLink: z.boolean().default(false),
     defaultMachine: z.string(),
     machines: z.record(z.string().regex(/^[a-z0-9-]+$/), z.uuid()),
+    models: z.array(ModelPreference).optional(),
   })
   .refine((config) => Object.hasOwn(config.machines, config.defaultMachine), {
     message: "defaultMachine must be one of the machines",

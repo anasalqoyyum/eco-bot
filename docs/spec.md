@@ -214,7 +214,7 @@ Configuration, in `~/.config/eco-bot/config.json`, or in the file that `ECO_BOT_
 }
 ```
 
-`mcpUrl` is optional and replaces the address that the bot finds by itself.
+`mcpUrl` is optional and replaces the address that the bot finds by itself. `models` is an optional ordered list of `{ model, provider?, effort?, options? }` entries; the bot uses the first available entry by default and automatically falls back through the list when a run fails with a rate-limit or usage-exhausted error.
 
 ### T3 Code sign-in expires every 30 days
 

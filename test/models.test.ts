@@ -1,32 +1,64 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createBot, type SlackReply } from "../src/bot.ts";
-import { resolveModelSelection } from "../src/models.ts";
+import { isUsageLimitError, resolveModelChain, resolveModelSelection } from "../src/models.ts";
 import { Store } from "../src/store.ts";
-import type { CapabilityProvider, LaunchInput } from "../src/t3.ts";
+import type { CapabilityProvider, LaunchInput, ModelSelection, ReadResult } from "../src/t3.ts";
 import { parseTarget } from "../src/target.ts";
 import { CONFIG, mention, stubT3, WSL } from "./fixtures.ts";
 
 const providers: CapabilityProvider[] = [
   {
+    providerInstanceId: "claudeAgent",
+    driverKind: "claudeAgent",
+    displayName: "Claude",
+    models: [
+      {
+        id: "claude-opus-5-6",
+        label: "Claude Opus 5.6",
+        options: [{ id: "effort", values: ["low", "medium", "high", "xhigh"] }],
+      },
+    ],
+    constraints: [],
+  },
+  {
     providerInstanceId: "codex",
     driverKind: "codex",
     displayName: "Codex",
-    models: [{ id: "gpt-6.2-sol", label: "GPT 6.2 Sol" }],
+    models: [
+      {
+        id: "gpt-6.3-astra",
+        label: "GPT 6.3 Astra",
+        options: [{ id: "reasoningEffort", values: ["low", "medium", "high"] }],
+      },
+      { id: "gpt-6.2-sol", label: "GPT 6.2 Sol" },
+    ],
     constraints: [],
   },
   {
     providerInstanceId: "antigravity",
     driverKind: "antigravity",
     displayName: "Antigravity (Main)",
-    models: [{ id: "gemini-4-neon", label: "Gemini Neon" }],
+    models: [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"] }],
+      },
+    ],
     constraints: [],
   },
   {
     providerInstanceId: "antigravity_personal",
     driverKind: "antigravity",
     displayName: "Antigravity (Personal)",
-    models: [{ id: "gemini-4-neon", label: "Gemini Neon" }],
+    models: [
+      {
+        id: "gemini-4-neon",
+        label: "Gemini Neon",
+        options: [{ id: "thought_level", values: ["low", "medium", "high", "xhigh"] }],
+      },
+    ],
     constraints: [],
   },
   {
@@ -90,6 +122,29 @@ test("resolveModelSelection handles unique, provider-qualified, ambiguous, disab
   }
 });
 
+test("resolveModelChain maps effort to each provider's option id and matches provider display names", () => {
+  const chain = resolveModelChain(
+    [
+      { model: "claude-opus-5-6", effort: "high" },
+      { provider: "Antigravity (Main)", model: "gemini-4-neon", effort: "high" },
+      { model: "gpt-6.3-astra", effort: "medium" },
+      { model: "non-existent", effort: "high" },
+    ],
+    providers,
+  );
+  assert.deepEqual(
+    chain.map((entry) => entry.selection),
+    [
+      { instanceId: "claudeAgent", model: "claude-opus-5-6", options: { effort: "high" } },
+      { instanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } },
+      { instanceId: "codex", model: "gpt-6.3-astra", options: { reasoningEffort: "medium" } },
+    ],
+  );
+  assert.equal(isUsageLimitError("Claude API rate limit reached. Try again later."), true);
+  assert.equal(isUsageLimitError("Out of credits"), true);
+  assert.equal(isUsageLimitError("SyntaxError: unexpected token"), false);
+});
+
 test("bot launches with resolved modelSelection and rejects unknown models with offered list", async (t: TestContext) => {
   const store = new Store(":memory:");
   t.after(() => store.close());
@@ -136,4 +191,108 @@ test("bot launches with resolved modelSelection and rejects unknown models with 
   assert.equal(launches.length, 1);
   assert.match(replies.at(-1)!.text, /Model "missing-model" is not offered on \*\*wsl\*\*/);
   assert.match(replies.at(-1)!.text, /gpt-6\.2-sol/);
+});
+
+test("default model chain falls back automatically on usage limit and skips cooled-down model next", async (t: TestContext) => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  let clock = 1_000_000;
+  const launches: LaunchInput[] = [];
+  const configured: ModelSelection[] = [];
+  const replies: SlackReply[] = [];
+  let nextRun = 1;
+
+  const t3 = stubT3({
+    capabilities: async () => ({ providers }),
+    launch: async (input) => {
+      launches.push(input);
+      return { threadId: "thread-1", projectId: "p", runId: `run-${nextRun++}`, status: "queued" };
+    },
+    configure: async ({ modelSelection }) => {
+      configured.push(modelSelection);
+    },
+    send: async ({ threadId }) => ({ threadId, runId: `run-${nextRun++}`, delivery: "started" }),
+    wait: async ({ runId }) => ({
+      runId: runId ?? "run-1",
+      status: runId === "run-1" ? "failed" : "completed",
+      timedOut: false,
+    }),
+    read: async ({ view }): Promise<ReadResult> => ({
+      thread: { status: "completed", pendingRequestCount: 0 },
+      recentRuns: [],
+      items:
+        view === "activity"
+          ? [
+              {
+                position: 1,
+                runId: "run-1",
+                type: "error",
+                status: "failed",
+                text: "Claude API rate limit reached. Try again later.",
+                textTruncated: false,
+              },
+            ]
+          : [
+              {
+                position: 2,
+                runId: "run-2",
+                type: "assistant_message",
+                status: "completed",
+                text: "Answered by Neon.",
+                textTruncated: false,
+              },
+              {
+                position: 3,
+                runId: "run-3",
+                type: "assistant_message",
+                status: "completed",
+                text: "Second request answered directly by Neon.",
+                textTruncated: false,
+              },
+            ],
+      earlierPosition: null,
+    }),
+  });
+
+  const bot = createBot({
+    config: {
+      ...CONFIG,
+      models: [
+        { model: "claude-opus-5-6", effort: "high" },
+        { provider: "Antigravity (Main)", model: "gemini-4-neon", effort: "high" },
+        { model: "gpt-6.3-astra", effort: "medium" },
+      ],
+    },
+    t3,
+    store,
+    reply: async (r) => replies.push(r),
+    readThread: async () => [],
+    log: () => {},
+    now: () => clock,
+  });
+
+  await bot.handle(mention("en: summarize this", { ts: "100.1" }));
+  assert.deepEqual(launches[0]?.modelSelection, {
+    instanceId: "claudeAgent",
+    model: "claude-opus-5-6",
+    options: { effort: "high" },
+  });
+  assert.deepEqual(configured, [
+    { instanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } },
+  ]);
+  assert.equal(
+    replies.some((r) => /claude-opus-5-6 \(high\).*Falling back to `gemini-4-neon \(high\)`/.test(r.text)),
+    true,
+  );
+  assert.equal(replies.at(-1)?.text, "Answered by Neon.");
+
+  // Next request within cooldown starts straight on Neon without wasting a run on Opus.
+  clock += 60_000;
+  await bot.handle(mention("en: another question", { ts: "100.2" }));
+  assert.deepEqual(launches[1]?.modelSelection, {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    options: { thought_level: "high" },
+  });
+  assert.equal(replies.at(-1)?.text, "Second request answered directly by Neon.");
 });

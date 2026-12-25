@@ -33,6 +33,7 @@ export function stubT3(overrides: Partial<T3> = {}): T3 {
     read: async () => emptyRead,
     send: async (input) => ({ threadId: input.threadId, runId: "run-1", delivery: "started" }),
     sendAttachments: async (input) => ({ threadId: input.threadId, runId: "run-1", delivery: "started" }),
+    configure: async () => {},
     stop: async () => ({ runId: null, status: "no_active_run" }),
     queuedRuns: async () => [],
     cancelQueued: async () => {},

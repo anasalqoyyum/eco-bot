@@ -203,6 +203,12 @@ export class Store {
       .run(statusTs, statusText, channel, ts);
   }
 
+  updateRunId({ channel, ts }: RequestKey, runId: string): void {
+    this.#db
+      .prepare(`UPDATE requests SET runId = ? WHERE channel = ? AND ts = ?`)
+      .run(runId, channel, ts);
+  }
+
   finish({ channel, ts }: RequestKey): void {
     this.#db
       .prepare(

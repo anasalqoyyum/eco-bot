@@ -32,6 +32,7 @@ pnpm start                           # connect to Slack
 - `pnpm start` reads `ECO_BOT_SLACK_APP_TOKEN` and `ECO_BOT_SLACK_BOT_TOKEN` from `~/.config/eco-bot/slack.env`.
 - The sign-in lasts 30 days. The bot sends a direct message on each of the last three days. The token is in `~/.local/state/eco-bot`, not in this repository.
 - Set `postThreadLink` to `true` in `config.json` to post the T3 Code link with each start.
+- Set `models` in `config.json` to an ordered list of `{ model, provider?, effort?, options? }` entries to pick the default model and automatic usage-limit fallbacks.
 - Every command and the service read `~/.config/eco-bot/config.json`. Set `ECO_BOT_CONFIG` to use another file.
 
 ## Run as a service

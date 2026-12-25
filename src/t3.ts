@@ -18,6 +18,7 @@ const Status = z.string();
 export const ModelSelectionSchema = z.object({
   instanceId: z.string(),
   model: z.string(),
+  options: z.record(z.string(), z.union([z.string(), z.boolean()])).optional(),
 });
 export type ModelSelection = z.infer<typeof ModelSelectionSchema>;
 
@@ -122,9 +123,15 @@ const Project = z.object({
 export type Project = z.infer<typeof Project>;
 const ProjectPage = z.object({ projects: z.array(Project), nextCursor: z.number().nullable() });
 
+const CapabilityModelOptionSchema = z.object({
+  id: z.string(),
+  values: z.array(z.union([z.string(), z.boolean()])),
+});
+
 const CapabilityModelSchema = z.object({
   id: z.string(),
   label: z.string().nullish(),
+  options: z.array(CapabilityModelOptionSchema).nullish(),
 });
 
 export const CapabilityProviderSchema = z.object({
@@ -220,6 +227,7 @@ export interface T3 {
       clientRequestId: string;
     },
   ): Promise<SendResult>;
+  configure(input: ThreadRef & { modelSelection: ModelSelection }): Promise<void>;
   /** Interrupts the active run and pauses the queue, as the Stop button in T3 Code does. */
   stop(input: ThreadRef & { clientRequestId: string }): Promise<StopResult>;
   queuedRuns(input: ThreadRef): Promise<string[]>;
@@ -322,6 +330,9 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
     send: (input) => call("t3_thread_send", { ...input, mode: "queue" }, SendResult),
     sendAttachments: ({ environmentId: _ignored, ...input }) =>
       call("t3_thread_send_attachments", input, SendResult),
+    async configure(input) {
+      await call("t3_thread_configure", input, z.unknown());
+    },
     stop: (input) => call("t3_thread_interrupt", { ...input, stop: true }, StopResult),
     async queuedRuns(input) {
       const runIds: string[] = [];

@@ -1,14 +1,34 @@
+import type { ModelPreference } from "./config.ts";
 import type { CapabilityProvider, ModelSelection } from "./t3.ts";
+
+const EFFORT_OPTION_IDS = ["effort", "thought_level", "reasoningEffort"] as const;
+
+const USAGE_LIMIT_PATTERN =
+  /\b(rate[- ]?limit|usage[- ]?limit|quota|out of credits?|insufficient[_ ]credits?|credits? exhausted|capacity|too many requests|429|limit reached|usage empty|usage exhausted)\b/i;
 
 export type ModelResolution =
   | { readonly ok: true; readonly selection: ModelSelection }
   | { readonly ok: false; readonly error: string };
 
+export interface ResolvedFallbackModel {
+  readonly selection: ModelSelection;
+  readonly display: string;
+}
+
 interface ModelCandidate {
   readonly providerInstanceId: string;
+  readonly driverKind: string;
   readonly providerName: string;
   readonly id: string;
   readonly label: string | null;
+  readonly options: ReadonlyArray<{
+    readonly id: string;
+    readonly values: ReadonlyArray<string | boolean>;
+  }>;
+}
+
+export function isUsageLimitError(text: string | undefined): boolean {
+  return text !== undefined && USAGE_LIMIT_PATTERN.test(text);
 }
 
 export function enabledProviders(
@@ -18,6 +38,19 @@ export function enabledProviders(
     (provider) =>
       provider.models.length > 0 &&
       !provider.constraints.some((constraint) => /disabled/i.test(constraint)),
+  );
+}
+
+function toCandidates(providers: ReadonlyArray<CapabilityProvider>): ModelCandidate[] {
+  return enabledProviders(providers).flatMap((provider) =>
+    provider.models.map((model) => ({
+      providerInstanceId: provider.providerInstanceId,
+      driverKind: provider.driverKind,
+      providerName: provider.displayName ?? provider.providerInstanceId,
+      id: model.id,
+      label: model.label ?? null,
+      options: model.options ?? [],
+    })),
   );
 }
 
@@ -45,15 +78,7 @@ export function resolveModelSelection(
   machine: string,
   catalogForError: ReadonlyArray<CapabilityProvider> = providers,
 ): ModelResolution {
-  const active = enabledProviders(providers);
-  const candidates: ModelCandidate[] = active.flatMap((provider) =>
-    provider.models.map((model) => ({
-      providerInstanceId: provider.providerInstanceId,
-      providerName: provider.displayName ?? provider.providerInstanceId,
-      id: model.id,
-      label: model.label ?? null,
-    })),
-  );
+  const candidates = toCandidates(providers);
   const trimmed = query.trim();
   const lower = trimmed.toLowerCase();
 
@@ -64,7 +89,8 @@ export function resolveModelSelection(
     const modelQuery = trimmed.slice(slash + 1).toLowerCase();
     const exact = candidates.filter(
       (candidate) =>
-        candidate.providerInstanceId.toLowerCase() === providerQuery &&
+        (candidate.providerInstanceId.toLowerCase() === providerQuery ||
+          candidate.providerName.toLowerCase() === providerQuery) &&
         candidate.id.toLowerCase() === modelQuery,
     );
     if (exact.length === 1) {
@@ -117,4 +143,87 @@ export function resolveModelSelection(
     ok: false,
     error: `Model "${trimmed}" is not offered on **${machine}**. Offered models:\n${formatOfferedModels(catalogForError)}`,
   };
+}
+
+function buildOptions(
+  candidate: ModelCandidate,
+  preference: ModelPreference,
+): Record<string, string | boolean> | undefined {
+  const options: Record<string, string | boolean> = { ...preference.options };
+  if (preference.effort !== undefined) {
+    const wanted = preference.effort.toLowerCase();
+    for (const optionId of EFFORT_OPTION_IDS) {
+      const option = candidate.options.find((entry) => entry.id === optionId);
+      if (option === undefined) continue;
+      const matchedValue = option.values.find(
+        (value): value is string => typeof value === "string" && value.toLowerCase() === wanted,
+      );
+      if (matchedValue !== undefined && !Object.hasOwn(options, optionId)) {
+        options[optionId] = matchedValue;
+        break;
+      }
+    }
+  }
+  return Object.keys(options).length > 0 ? options : undefined;
+}
+
+function matchesProvider(candidate: ModelCandidate, providerQuery: string): boolean {
+  const lower = providerQuery.toLowerCase();
+  return (
+    candidate.providerInstanceId.toLowerCase() === lower ||
+    candidate.providerName.toLowerCase() === lower ||
+    candidate.driverKind.toLowerCase() === lower
+  );
+}
+
+/** Resolves an ordered fallback chain against the target machine's offered providers. */
+export function resolveModelChain(
+  preferences: ReadonlyArray<ModelPreference>,
+  providers: ReadonlyArray<CapabilityProvider>,
+): ResolvedFallbackModel[] {
+  const candidates = toCandidates(providers);
+  const resolved: ResolvedFallbackModel[] = [];
+  const seen = new Set<string>();
+
+  for (const preference of preferences) {
+    let providerQuery = preference.provider?.trim();
+    let modelQuery = preference.model.trim();
+    const slash = modelQuery.indexOf("/");
+    if (providerQuery === undefined && slash > 0) {
+      const maybeProvider = modelQuery.slice(0, slash);
+      const maybeModel = modelQuery.slice(slash + 1);
+      if (candidates.some((candidate) => matchesProvider(candidate, maybeProvider))) {
+        providerQuery = maybeProvider;
+        modelQuery = maybeModel;
+      }
+    }
+
+    const pool =
+      providerQuery === undefined
+        ? candidates
+        : candidates.filter((candidate) => matchesProvider(candidate, providerQuery));
+    const lowerModel = modelQuery.toLowerCase();
+    const match =
+      pool.find((candidate) => candidate.id.toLowerCase() === lowerModel) ??
+      pool.find(
+        (candidate) => candidate.label !== null && candidate.label.toLowerCase() === lowerModel,
+      );
+    if (match === undefined) continue;
+
+    const options = buildOptions(match, preference);
+    const key = `${match.providerInstanceId}/${match.id}:${JSON.stringify(options ?? {})}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const effortLabel = preference.effort ? ` (${preference.effort})` : "";
+    resolved.push({
+      selection: {
+        instanceId: match.providerInstanceId,
+        model: match.id,
+        ...(options === undefined ? {} : { options }),
+      },
+      display: `${match.id}${effortLabel}`,
+    });
+  }
+  return resolved;
 }
