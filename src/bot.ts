@@ -70,6 +70,7 @@ interface FallbackState {
   readonly remaining: ResolvedFallbackModel[];
   readonly message: string;
   readonly clientRequestId: string;
+  readonly relaunch?: Omit<Parameters<T3["launch"]>[0], "modelSelection" | "clientRequestId">;
 }
 
 interface Launch {
@@ -410,6 +411,11 @@ export function createBot(options: BotOptions): Bot {
             remaining,
             message: base.message,
             clientRequestId: base.clientRequestId,
+            // Pending uploads are claimed by the first launch, so only attachment-free launches
+            // start a fresh thread on fallback (giving the fallback provider its own runtimeMode).
+            ...(base.attachments === undefined || base.attachments.length === 0
+              ? { relaunch: base }
+              : {}),
           } satisfies FallbackState,
         };
       } catch (error) {
@@ -585,8 +591,8 @@ export function createBot(options: BotOptions): Bot {
   /** The text that ends the request, or nothing when a `stop` command reports the end. */
   async function finalReply(initialRun: Running, fallback?: FallbackState): Promise<string | undefined> {
     let run = initialRun;
-    const thread = { environmentId: run.environmentId, threadId: run.threadId };
-    const link = threadLink(run.environmentId, run.threadId);
+    let thread = { environmentId: run.environmentId, threadId: run.threadId };
+    let link = threadLink(run.environmentId, run.threadId);
     const startedAt = now();
     const existingPending = store.pendingQuestion(run.channel, run.threadTs);
     const postedQuestionIds = new Set<string>(
@@ -701,16 +707,39 @@ export function createBot(options: BotOptions): Bot {
                 run,
                 `\`${previous.display}\` hit its usage limit. Falling back to \`${next.display}\`.`,
               );
-              await t3.configure({ ...thread, modelSelection: next.selection });
-              const resent = await twice(() =>
-                t3.send({
-                  ...thread,
-                  message: fallback.message,
-                  clientRequestId: `${fallback.clientRequestId}:fallback:${fallbackAttempts}`,
-                }),
-              );
-              store.updateRunId(run, resent.runId);
-              run = { ...run, runId: resent.runId };
+              const fallbackRequestId = `${fallback.clientRequestId}:fallback:${fallbackAttempts}`;
+              if (fallback.relaunch !== undefined) {
+                const relaunched = await launchOne({
+                  ...fallback.relaunch,
+                  modelSelection: next.selection,
+                  clientRequestId: fallbackRequestId,
+                });
+                if (relaunched.runId === null) {
+                  return `T3 Code created the fallback thread but started no run: ${threadLink(run.environmentId, relaunched.threadId)}`;
+                }
+                const nextPlace: Launched = {
+                  machine: run.machine,
+                  project: run.project,
+                  environmentId: run.environmentId,
+                  threadId: relaunched.threadId,
+                  runId: relaunched.runId,
+                };
+                store.saveLaunch(run, nextPlace, "waiting");
+                run = { ...run, ...nextPlace };
+                thread = { environmentId: run.environmentId, threadId: run.threadId };
+                link = threadLink(run.environmentId, run.threadId);
+              } else {
+                await t3.configure({ ...thread, modelSelection: next.selection });
+                const resent = await twice(() =>
+                  t3.send({
+                    ...thread,
+                    message: fallback.message,
+                    clientRequestId: fallbackRequestId,
+                  }),
+                );
+                store.updateRunId(run, resent.runId);
+                run = { ...run, runId: resent.runId };
+              }
               continue;
             }
             return clip(`The run failed: ${problem?.text ?? "T3 Code gave no reason."}`, `\n\n${link}`);

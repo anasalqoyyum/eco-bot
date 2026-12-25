@@ -296,9 +296,12 @@ test("default model chain falls back automatically on usage limit and skips cool
     model: "claude-opus-5-6",
     options: { effort: "high" },
   });
-  assert.deepEqual(configured, [
-    { instanceId: "antigravity", model: "gemini-4-neon", options: { thought_level: "high" } },
-  ]);
+  assert.deepEqual(launches[1]?.modelSelection, {
+    instanceId: "antigravity",
+    model: "gemini-4-neon",
+    options: { thought_level: "high" },
+  });
+  assert.equal(configured.length, 0);
   assert.equal(
     replies.some((r) => /claude-opus-5-6 \(high\).*Falling back to `gemini-4-neon \(high\)`/.test(r.text)),
     true,
@@ -308,7 +311,7 @@ test("default model chain falls back automatically on usage limit and skips cool
   // Next request within cooldown starts straight on Neon without wasting a run on Opus.
   clock += 60_000;
   await bot.handle(mention("en: another question", { ts: "100.2" }));
-  assert.deepEqual(launches[1]?.modelSelection, {
+  assert.deepEqual(launches[2]?.modelSelection, {
     instanceId: "antigravity",
     model: "gemini-4-neon",
     options: { thought_level: "high" },
