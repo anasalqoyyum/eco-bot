@@ -7,11 +7,12 @@ display_information:
     Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread.
 
     What to send it
-    • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" to choose where it runs.
+    • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" or "machine@model:" to choose where and how it runs.
     • Machine checks: ask what is running, what failed, or what is filling the disk.
+    • Summaries and check-ins: send "catchup 24h" in a channel (or "catchup" in a thread) to summarize messages, or ask in plain language for a recurring check-in.
     • Everything else: look something up, compare options, or draft a document. No machine name needed.
 
-    Reply in the thread to keep going, or say "stop" to end the run. Only Anas can start work with it.
+    Reply in the thread to keep going, answer an agent's question, or say "stop" to end the run. Only Anas can start work with it.
 features:
   app_home:
     messages_tab_enabled: true
@@ -27,6 +28,7 @@ oauth_config:
       - im:history
       - channels:history
       - groups:history
+      - files:read
 settings:
   event_subscriptions:
     bot_events:

@@ -4,12 +4,16 @@ Anas' Eco is a Slack bot, mentioned as `@anas-eco`, that starts T3 Code threads 
 
 The design, setup steps and phases are in [docs/spec.md](docs/spec.md). The Slack app is defined in [slack-app-manifest.yaml](slack-app-manifest.yaml).
 
-A mention or a direct message starts a T3 Code thread, and a reply in the same Slack thread continues it. A request inside a Slack thread carries the thread's earlier messages as context.
+A mention or a direct message starts a T3 Code thread, and a reply in the same Slack thread continues it. A request inside a Slack thread carries the thread's earlier messages as context. During a long run, the bot edits its start message in place with current progress. When an agent asks a question, the bot posts the question in Slack and sends your reply back to T3 Code.
 
-Two messages are commands, when they are the whole message:
+Commands:
 
+- `[<machine>[/<project>][@<model>]:] <prompt>` or `@<model>: <prompt>` picks the machine, project, and model. Specify `<provider>/<model>` if several providers offer the same model.
 - `stop` in a Slack thread ends its running session and cancels the requests queued behind it.
 - `machines` lists each machine with its status and projects.
+- `catchup <period>` (for example `catchup 24h` or `catchup 7d`) summarizes a channel over that period, and `catchup` in a thread summarizes that thread.
+- Recurring check-ins: ask in plain language for a scheduled check-in, and the bot polls bound threads and posts each finished run once.
+- Slack files: requires the `files:read` scope on the Slack app. Images and binary files upload to the hub (`en`); plain text files can also be forwarded to linked machines.
 
 ## Setup
 

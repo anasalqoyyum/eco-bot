@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { createBot } from "../src/bot.ts";
 import { Store } from "../src/store.ts";
 import { T3ToolError, type T3, type WaitResult } from "../src/t3.ts";
-import { CONFIG, HUB, mention, WSL } from "./fixtures.ts";
+import { CONFIG, HUB, mention, stubT3, WSL } from "./fixtures.ts";
 
 /** One T3 Code thread that runs one request at a time, as T3 Code does. */
 function fakeThread() {
@@ -26,7 +26,7 @@ function fakeThread() {
     run.ended.resolve();
     startNext();
   };
-  const t3: T3 = {
+  const t3: T3 = stubT3({
     launch: async () => ({ threadId: "t", projectId: "p", runId: add(), status: "queued" }),
     send: async () => ({ threadId: "t", runId: add(), delivery: "queued" }),
     async wait({ runId }): Promise<WaitResult> {
@@ -43,7 +43,12 @@ function fakeThread() {
         text: `answer of ${run.id}`,
         textTruncated: false,
       }));
-      return { thread: { status: "", pendingRequestCount: 0 }, items, earlierPosition: null };
+      return {
+        thread: { status: "", pendingRequestCount: 0 },
+        recentRuns: [],
+        items,
+        earlierPosition: null,
+      };
     },
     async stop() {
       paused = true;
@@ -59,7 +64,7 @@ function fakeThread() {
       links: [{ environmentId: WSL, label: "", status: "reachable", expiresAt: "" }],
     }),
     projects: async () => [],
-  };
+  });
   return { t3, end, statuses: () => runs.map((run) => run.status) };
 }
 

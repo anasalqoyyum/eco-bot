@@ -16,7 +16,7 @@ import {
   type T3,
   type WaitResult,
 } from "../src/t3.ts";
-import { CONFIG, HUB, mention, WSL } from "./fixtures.ts";
+import { CONFIG, HUB, mention, stubT3, WSL } from "./fixtures.ts";
 
 const LINK = `https://app.t3.codes/threads/${HUB}/thread-1`;
 const completed: WaitResult = { runId: "run-1", status: "completed", timedOut: false };
@@ -25,6 +25,7 @@ const timedOut: WaitResult = { runId: "run-1", status: "running", timedOut: true
 function page(text: string, type = "assistant_message", pendingRequestCount = 0): ReadResult {
   return {
     thread: { status: "completed", pendingRequestCount },
+    recentRuns: [],
     items: [{ position: 1, runId: "run-1", type, status: "completed", text, textTruncated: false }],
     earlierPosition: null,
   };
@@ -50,24 +51,14 @@ function setup(t: TestContext, overrides: Partial<T3> = {}, options: SetupOption
   const logs: string[] = [];
   const store = new Store(path);
   t.after(() => store.close());
-  const t3: T3 = {
-    launch: async () => ({ threadId: "thread-1", projectId: "p", runId: "run-1", status: "queued" }),
-    wait: async () => completed,
+  const t3: T3 = stubT3({
     read: async () => page("The answer"),
     send: async (input) => {
       sends.push(input);
       return { threadId: input.threadId, runId: "run-1", delivery: "started" };
     },
-    stop: async () => ({ runId: null, status: "no_active_run" }),
-    queuedRuns: async () => [],
-    cancelQueued: async () => {},
-    links: async () => ({
-      environmentId: HUB,
-      links: [{ environmentId: WSL, label: "WSL", status: "reachable", expiresAt: "" }],
-    }),
-    projects: async () => [],
     ...overrides,
-  };
+  });
   const { launch } = t3;
   t3.launch = (input) => {
     launches.push(input);
@@ -193,7 +184,7 @@ test("says once that the agent needs input, then posts the reply", async (t) => 
   const waits = [timedOut, timedOut, completed];
   const { bot, texts } = setup(t, {
     wait: async () => waits.shift()!,
-    read: async ({ limit }) => (limit === 1 ? page("", "assistant_message", 1) : page("The answer")),
+    read: async ({ view }) => (view === "activity" ? page("", "assistant_message", 1) : page("The answer")),
   });
   await bot.handle(mention("hi"));
   assert.deepEqual(texts().slice(1), [`Needs input. Answer in T3 Code: ${LINK}`, "The answer"]);
@@ -351,7 +342,7 @@ async function interrupt(path: string, step: "launch" | "link" | "wait") {
   const bot = createBot({
     config: CONFIG,
     store,
-    t3: {
+    t3: stubT3({
       launch: async () =>
         step === "launch"
           ? hang()
@@ -364,7 +355,7 @@ async function interrupt(path: string, step: "launch" | "link" | "wait") {
       queuedRuns: hang,
       cancelQueued: hang,
       projects: hang,
-    },
+    }),
     readThread: hang,
     reply: async () => (step === "link" ? hang() : undefined),
     log: () => {},

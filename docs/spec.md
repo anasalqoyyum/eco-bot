@@ -85,16 +85,17 @@ Checked on this machine on 2026-12-22.
 
 ### Command format
 
-`[<alias>[/<project>]:] <prompt>`
+`[<alias>[/<project>][@<model>]:] <prompt>` or `@<model>: <prompt>`
 
 - The target ends with a colon. Without the colon, a message such as "real quick, what is..." would go to Real.
-- The bot matches the target without a language model, so a prompt cannot change the machine.
+- The bot matches the target without a language model, so a prompt cannot change the machine or model.
 - With no target, the bot uses `defaultMachine`, which is en, and a new Scratch folder.
 - The project must match one project title on that machine, ignoring case. No match or several matches returns the list of projects.
+- `@<model>` (or `@<provider>/<model>` when several providers offer the same model ID) selects the model via `orchestrator_capabilities`. Unknown or disabled models are rejected with the machine's offered list.
 - With an alias and no project, the bot launches with `scratch: true`.
 - A project whose repository has a remote gets a new worktree. T3 Code marks these with `repositoryIdentity`. Any other project uses the T3 Code default for that project.
 - Aliases ignore case, because phone keyboards capitalize the first word.
-- An unknown alias before a slash, such as `wls/my-app:`, returns the list of aliases. Other text before a colon is part of the prompt.
+- An unknown alias before a slash, such as `wls/my-app:`, returns the list of aliases. Other text before a colon, including an email like `alice@example.com:`, is part of the prompt.
 
 ### New request
 
@@ -152,7 +153,8 @@ You ask for a check-in in plain language. The agent creates it with T3 Code's ow
 | --- | --- |
 | Target machine is offline | Checks `t3_environment_links` before the launch and says so in the Slack thread. It does not queue the request. |
 | Target machine or T3 Code goes offline during a run | Says so once after three failed waits, keeps trying, and posts the reply when the machine answers. |
-| Agent asks a question or waits for approval | Posts "needs input" with the thread link. You answer in T3 Code. |
+| Agent asks a question | Posts the question and its numbered options in the Slack thread, and sends your reply back with `t3_pending_request`. |
+| Agent waits for permission approval | Posts "needs input" with the thread link. You approve in T3 Code. |
 | Launch response is lost | Sends the same launch once more with the same `clientRequestId`. T3 Code answers with the thread it already made. [Source][replay] A lookup first would add nothing, because an empty result can mean that the launch is still in flight. The ID is valid only within one sign-in. |
 | Bot restarts during a run | Reads unfinished runs from SQLite and continues waiting. If the restart came during the launch, the bot repeats the launch as above. |
 | Hub is offline | Slack requests get no reply. This is the main cost of using one hub. |
@@ -168,7 +170,7 @@ Anyone who controls an allowed Slack account can run code on all linked machines
 - **Supervised** mode stalls, because the bot cannot approve permission requests.
 - Store the Slack tokens and the T3 Code token in files with mode `0600`, outside the repository.
 - Do not log prompts or replies. SQLite holds the text of a request until its launch succeeds, so a restart can repeat the launch. The bot then deletes it.
-- A direct message with an attached file is ignored, because Slack files are not supported yet.
+- Downloading Slack files requires `files:read` on the Slack app. Binary and image attachments upload to the hub (`en`) via `t3_attachment_prepare_upload`; T3 Code's peer forwarding does not yet support attachments on linked machines, so only plain text files are forwarded to linked machines.
 - Agent replies can contain source code. In a channel, every member can read them. Prefer direct messages for private repositories.
 
 ## What each request type depends on
@@ -254,11 +256,12 @@ You own the personal workspace, so you can approve the app yourself. A company w
        Mention @anas-eco or send it a direct message, and it starts a Code agent on Anas' machines. The answer arrives in the same Slack thread.
 
        What to send it
-       • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" to choose where it runs.
+       • Code work: fix a bug, review a change, or explain how something works. Start with "machine/project:" or "machine@model:" to choose where and how it runs.
        • Machine checks: ask what is running, what failed, or what is filling the disk.
+       • Summaries and check-ins: send "catchup 24h" in a channel (or "catchup" in a thread) to summarize messages, or ask in plain language for a recurring check-in.
        • Everything else: look something up, compare options, or draft a document. No machine name needed.
 
-       Reply in the thread to keep going, or say "stop" to end the run. Only Anas can start work with it.
+       Reply in the thread to keep going, answer an agent's question, or say "stop" to end the run. Only Anas can start work with it.
    features:
      app_home:
        messages_tab_enabled: true
@@ -274,6 +277,7 @@ You own the personal workspace, so you can approve the app yourself. A company w
          - im:history
          - channels:history
          - groups:history
+         - files:read
    settings:
      event_subscriptions:
        bot_events:

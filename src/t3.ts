@@ -7,13 +7,28 @@ import * as z from "zod";
 import type { RuntimeMode } from "./config.ts";
 import type { Token } from "./state.ts";
 
-const MAX_WAIT_MS = 45_000;
+const DEFAULT_WAIT_MS = 20_000;
 const CALL_TIMEOUT_MS = 90_000;
 const LIST_TIMEOUT_MS = 15_000;
 const PAGE_SIZE = 100;
 const MAX_ITEM_CHARS = 20_000;
 
 const Status = z.string();
+
+export const ModelSelectionSchema = z.object({
+  instanceId: z.string(),
+  model: z.string(),
+});
+export type ModelSelection = z.infer<typeof ModelSelectionSchema>;
+
+export const T3AttachmentSchema = z.object({
+  type: z.enum(["image", "file"]),
+  id: z.string(),
+  name: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type T3Attachment = z.infer<typeof T3AttachmentSchema>;
 
 const LaunchResult = z.object({
   threadId: z.string(),
@@ -27,18 +42,40 @@ const WaitResult = z.object({
   runId: z.string().nullable(),
   status: Status,
   timedOut: z.boolean(),
-  resultRun: z.object({ runId: z.string(), status: Status }).optional(),
+  pendingQuestionRequestIds: z.array(z.string()).nullish(),
+  resultRun: z.object({ runId: z.string(), status: Status }).nullish(),
 });
 export type WaitResult = z.infer<typeof WaitResult>;
 
+const RecentRunSchema = z.object({
+  runId: z.string(),
+  ordinal: z.number(),
+  status: Status,
+});
+
+const BackgroundTaskSchema = z.object({
+  taskId: z.string(),
+  kind: z.string(),
+  description: z.string().nullish(),
+});
+
 const ReadResult = z.object({
-  thread: z.object({ status: Status, pendingRequestCount: z.number() }),
+  thread: z.object({
+    status: Status,
+    pendingRequestCount: z.number(),
+    activeRunId: z.string().nullish(),
+    pendingQuestionRequestIds: z.array(z.string()).nullish(),
+    pendingBackgroundTasks: z.array(BackgroundTaskSchema).nullish(),
+  }),
+  recentRuns: z.array(RecentRunSchema).default([]),
   items: z.array(
     z.object({
       position: z.number(),
       runId: z.string().nullable(),
       type: z.string(),
       status: Status,
+      title: z.string().nullish(),
+      commandDescription: z.string().nullish(),
       text: z.string().nullable(),
       textTruncated: z.boolean(),
     }),
@@ -47,7 +84,11 @@ const ReadResult = z.object({
 });
 export type ReadResult = z.infer<typeof ReadResult>;
 
-const SendResult = z.object({ threadId: z.string(), runId: z.string(), delivery: z.string() });
+const SendResult = z.object({
+  threadId: z.string(),
+  runId: z.string(),
+  delivery: z.string().optional(),
+});
 export type SendResult = z.infer<typeof SendResult>;
 
 const StopResult = z.object({ runId: z.string().nullable(), status: Status });
@@ -81,6 +122,67 @@ const Project = z.object({
 export type Project = z.infer<typeof Project>;
 const ProjectPage = z.object({ projects: z.array(Project), nextCursor: z.number().nullable() });
 
+const CapabilityModelSchema = z.object({
+  id: z.string(),
+  label: z.string().nullish(),
+});
+
+export const CapabilityProviderSchema = z.object({
+  providerInstanceId: z.string(),
+  driverKind: z.string(),
+  displayName: z.string().nullish(),
+  models: z.array(CapabilityModelSchema),
+  omittedModels: z.number().nullish(),
+  constraints: z.array(z.string()),
+});
+export type CapabilityProvider = z.infer<typeof CapabilityProviderSchema>;
+
+const CapabilitiesResultSchema = z.object({
+  providers: z.array(CapabilityProviderSchema),
+});
+export type CapabilitiesResult = z.infer<typeof CapabilitiesResultSchema>;
+
+export const ScheduledTaskSchema = z.object({
+  scheduledTaskId: z.string(),
+  title: z.string(),
+  enabled: z.boolean(),
+  projectId: z.string(),
+  boundThreadId: z.string().nullable(),
+  lastRunStatus: z.string(),
+});
+export type ScheduledTask = z.infer<typeof ScheduledTaskSchema>;
+const ScheduledTasksResultSchema = z.object({ tasks: z.array(ScheduledTaskSchema) });
+
+export const PendingQuestionSchema = z.object({
+  id: z.string(),
+  header: z.string(),
+  question: z.string(),
+  options: z.array(
+    z.object({
+      label: z.string(),
+      description: z.string().default(""),
+      value: z.string().optional(),
+    }),
+  ),
+  allowCustomAnswer: z.boolean().optional(),
+  multiSelect: z.boolean().optional(),
+});
+export type PendingQuestion = z.infer<typeof PendingQuestionSchema>;
+
+const PendingQuestionListSchema = z.object({ requestIds: z.array(z.string()) });
+const PendingQuestionReadSchema = z.object({
+  requestId: z.string(),
+  questions: z.array(PendingQuestionSchema),
+});
+export type PendingQuestionRead = z.infer<typeof PendingQuestionReadSchema>;
+
+const PreparedUploadSchema = z.object({
+  attachmentId: z.string(),
+  relativeUrl: z.string(),
+  uploadUrl: z.string().optional(),
+});
+export type PreparedUpload = z.infer<typeof PreparedUploadSchema>;
+
 /** T3 Code ran the tool and refused. Its message is written for people. */
 export class T3ToolError extends Error {}
 
@@ -94,6 +196,8 @@ export interface LaunchInput {
   readonly title: string;
   readonly message: string;
   readonly runtimeMode: RuntimeMode;
+  readonly modelSelection?: ModelSelection;
+  readonly attachments?: ReadonlyArray<T3Attachment>;
   readonly clientRequestId: string;
 }
 
@@ -109,12 +213,33 @@ export interface T3 {
     input: ThreadRef & { view?: "messages" | "activity"; beforePosition?: number; limit?: number },
   ): Promise<ReadResult>;
   send(input: ThreadRef & { message: string; clientRequestId: string }): Promise<SendResult>;
+  sendAttachments(
+    input: ThreadRef & {
+      message?: string;
+      attachments: ReadonlyArray<T3Attachment>;
+      clientRequestId: string;
+    },
+  ): Promise<SendResult>;
   /** Interrupts the active run and pauses the queue, as the Stop button in T3 Code does. */
   stop(input: ThreadRef & { clientRequestId: string }): Promise<StopResult>;
   queuedRuns(input: ThreadRef): Promise<string[]>;
   cancelQueued(input: ThreadRef & { runId: string }): Promise<void>;
   links(): Promise<LinksResult>;
   projects(environmentId?: string): Promise<Project[]>;
+  capabilities(environmentId?: string, search?: string): Promise<CapabilitiesResult>;
+  scheduledTasks(environmentId?: string): Promise<ScheduledTask[]>;
+  listPendingQuestions(input: ThreadRef): Promise<string[]>;
+  readPendingQuestion(input: ThreadRef & { requestId: string }): Promise<PendingQuestionRead>;
+  respondPendingQuestion(
+    input: ThreadRef & { requestId: string; answers: Record<string, string | string[]> },
+  ): Promise<void>;
+  prepareUpload(upload: {
+    readonly type: "image" | "file";
+    readonly name: string;
+    readonly mimeType: string;
+    readonly sizeBytes: number;
+  }): Promise<PreparedUpload>;
+  uploadAttachment(prepared: PreparedUpload, bytes: Uint8Array, mimeType: string): Promise<void>;
 }
 
 export interface T3ClientOptions {
@@ -148,7 +273,11 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
         const text = response.content.flatMap((part) => (part.type === "text" ? [part.text] : []));
         throw new T3ToolError(text.join("\n") || `${name} failed without a message.`);
       }
-      return result.parse(response.structuredContent);
+      if (response.structuredContent !== undefined) return result.parse(response.structuredContent);
+      const rawText = response.content
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n");
+      return result.parse(rawText === "" ? {} : JSON.parse(rawText));
     } catch (error) {
       if (error instanceof UnauthorizedError) {
         throw new T3SignInError(
@@ -182,7 +311,7 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
         },
         LaunchResult,
       ),
-    wait: ({ timeoutMs = MAX_WAIT_MS, ...input }) =>
+    wait: ({ timeoutMs = DEFAULT_WAIT_MS, ...input }) =>
       call(
         "t3_thread_wait",
         { ...input, timeoutMs, untilDelegatedWorkSettled: true },
@@ -191,6 +320,8 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
     read: ({ limit = PAGE_SIZE, ...input }) =>
       call("t3_thread_read", { ...input, limit, maxCharsPerItem: MAX_ITEM_CHARS }, ReadResult),
     send: (input) => call("t3_thread_send", { ...input, mode: "queue" }, SendResult),
+    sendAttachments: ({ environmentId: _ignored, ...input }) =>
+      call("t3_thread_send_attachments", input, SendResult),
     stop: (input) => call("t3_thread_interrupt", { ...input, stop: true }, StopResult),
     async queuedRuns(input) {
       const runIds: string[] = [];
@@ -224,6 +355,53 @@ export function createT3Client({ mcpUrl, token }: T3ClientOptions): T3 {
         cursor = page.nextCursor;
       }
       return projects.filter((project) => !project.archivedAt && !project.deletedAt);
+    },
+    capabilities: (environmentId, search) =>
+      call(
+        "orchestrator_capabilities",
+        {
+          ...(environmentId === undefined ? {} : { environmentId }),
+          ...(search === undefined ? {} : { search }),
+        },
+        CapabilitiesResultSchema,
+        LIST_TIMEOUT_MS,
+      ),
+    async scheduledTasks(environmentId) {
+      const { tasks } = await call(
+        "list_scheduled_tasks",
+        environmentId === undefined ? {} : { environmentId },
+        ScheduledTasksResultSchema,
+        LIST_TIMEOUT_MS,
+      );
+      return tasks;
+    },
+    async listPendingQuestions(input) {
+      const { requestIds } = await call(
+        "t3_pending_request",
+        { ...input, action: "list" },
+        PendingQuestionListSchema,
+      );
+      return requestIds;
+    },
+    readPendingQuestion: (input) =>
+      call("t3_pending_request", { ...input, action: "read" }, PendingQuestionReadSchema),
+    async respondPendingQuestion(input) {
+      await call("t3_pending_request", { ...input, action: "respond" }, z.unknown());
+    },
+    prepareUpload: (upload) => call("t3_attachment_prepare_upload", { upload }, PreparedUploadSchema),
+    async uploadAttachment(prepared, bytes, mimeType) {
+      const targetUrl = prepared.uploadUrl ?? new URL(prepared.relativeUrl, mcpUrl()).toString();
+      const response = await fetch(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": mimeType },
+        body: Buffer.from(bytes),
+      });
+      if (!response.ok) {
+        const detail = await response.text().catch(() => "");
+        throw new T3ToolError(
+          `Uploading attachment failed (${response.status})${detail ? `: ${detail}` : "."}`,
+        );
+      }
     },
   };
 }

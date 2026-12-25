@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { configPath, loadConfig, localMcpUrl } from "./config.ts";
 import { createBot } from "./bot.ts";
+import { pollCheckins } from "./checkins.ts";
+import { configPath, loadConfig, localMcpUrl } from "./config.ts";
 import { acquireLock } from "./lock.ts";
 import { login } from "./login.ts";
 import { remindOfExpiry } from "./reminder.ts";
@@ -14,6 +15,7 @@ import { Store } from "./store.ts";
 import { createT3Client } from "./t3.ts";
 
 const REMINDER_INTERVAL_MS = 60 * 60 * 1000;
+const CHECKIN_POLL_INTERVAL_MS = 30 * 1000;
 
 const USAGE = `Usage:
   pnpm start                                Connect to Slack and run the bot
@@ -55,7 +57,10 @@ async function start(): Promise<void> {
     t3,
     store,
     reply: slack.post,
+    update: slack.update,
     readThread: slack.readThread,
+    readChannel: slack.readChannel,
+    downloadFile: slack.downloadFile,
     log: print,
   });
   const remind = () =>
@@ -66,15 +71,30 @@ async function start(): Promise<void> {
       post: slack.post,
     }).catch((error: unknown) => print(`The sign-in reminder failed: ${String(error)}`));
 
+  let pollingCheckins = false;
+  const checkCheckins = () => {
+    if (pollingCheckins) return;
+    pollingCheckins = true;
+    void pollCheckins({ t3, store, reply: slack.post, log: print })
+      .catch((error: unknown) => print(`Polling check-ins failed: ${String(error)}`))
+      .finally(() => {
+        pollingCheckins = false;
+      });
+  };
+
   // Reads the unfinished requests before new events arrive, and finishes them in the background.
   void bot.recover();
   await slack.connect(config.slackTeamId, (payload) => void bot.handle(payload));
   print("Connected to Slack.");
   void remind();
-  setInterval(remind, REMINDER_INTERVAL_MS);
+  checkCheckins();
+  const reminderTimer = setInterval(remind, REMINDER_INTERVAL_MS);
+  const checkinTimer = setInterval(checkCheckins, CHECKIN_POLL_INTERVAL_MS);
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => {
+      clearInterval(reminderTimer);
+      clearInterval(checkinTimer);
       // Runs in progress continue in T3 Code, and the next start picks them up.
       void slack.disconnect().finally(() => {
         lock.release();
